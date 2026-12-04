@@ -1,0 +1,75 @@
+# 代码阅读指南
+
+`commands/` 目录下只放置用户级业务命令文件及其同目录黑盒测试（`package commands_test`），每个命令在 `init()` 中向 `internal/registry` 注册构造函数与可选配置示例（`ConfigDoc`）。新增命令无需修改框架代码。
+
+## 六个内部包
+
+| 目录 | 职责 |
+|---|---|
+| `internal/cli` | 命令树组装与框架管理子命令（`root`、`alias`、`config`、`install`、`uninstall`） |
+| `internal/installer` | 安装清单、四套 Shell 适配器生成、别名存储与循环校验 |
+| `internal/config` | 通用按节 `yaml.v3` 用户配置读取（`LoadSection` / `LoadRaw`）、路径定位与 YAML 格式化 |
+| `internal/executil` | 进程退出码运行时、父 Shell 切目录协议、外部命令与原生 TTY 管道执行 |
+| `internal/fsutil` | 原子临时写入、跨平台 `flock` 系统锁与跨卷/平台文件操作差异 |
+| `internal/registry` | 用户级业务命令自注册表与配置说明收集（`Register` / `All` / `ConfigDocs`） |
+
+## 目录结构
+
+```text
+gbin/
+├── .github/workflows/
+│   ├── ci.yml                  # 多平台测试、vet、fmt、race 与六目标交叉编译
+│   └── release.yml             # v* 标签构建 Release 产物与 SHA-256 校验和
+├── commands/
+│   ├── runcmd.go               # 任务模板插值、list 子命令与原生管道调用
+│   ├── runcmd_test.go          # runcmd 黑盒单元测试（含子进程桩）
+│   ├── saferm.go               # 私有回收站、-rf/--raw 兼容、跨卷安全复制、list/restore/clean
+│   ├── saferm_test.go          # saferm 黑盒单元测试
+│   ├── scd.go                  # 智能目录跳转、多段与边界匹配、历史管理与 Tab 补全
+│   └── scd_test.go             # scd 黑盒单元测试
+├── configs/
+│   └── example.yml             # 用户配置示例（scd / runcmd）
+├── docs/
+│   ├── code-guide.md           # 架构与代码导读
+│   └── dependencies.md         # 依赖说明与体积实测
+├── internal/
+│   ├── cli/
+│   │   ├── alias.go            # gbin alias list / set / rm 运行时命令
+│   │   ├── alias_test.go       # gbin alias 生命周期与自动刷新测试
+│   │   ├── config.go           # gbin config path / show / example
+│   │   ├── config_test.go      # config show / example 测试
+│   │   ├── install.go          # gbin install 入口
+│   │   ├── root.go             # 命令树组装与 Unix -go 快捷入口分发
+│   │   ├── root_test.go        # 验证自注册命令与 commands/*.go 一致及 help 输出
+│   │   └── uninstall.go        # gbin uninstall 入口
+│   ├── installer/
+│   │   ├── aliases.go          # aliases.json 持久化、校验、DFS 循环检测、内外部分类
+│   │   ├── aliases_test.go     # 别名展开与多 Shell 原生函数生成测试
+│   │   ├── installer.go        # 清单校验、增量写入、冲突保护与卸载
+│   │   ├── installer_test.go   # 安装、幂等、冲突保护与卸载测试
+│   │   └── shell.go            # 生成 bash/zsh/fish/ps1 适配器、原生别名函数与补全
+│   ├── config/
+│   │   ├── config.go           # 通用 yaml.v3 按节解码（LoadRaw / LoadSection / FormatYAML）
+│   │   └── config_test.go      # YAML 按节解析、键名大小写/点号保留与格式化测试
+│   ├── executil/
+│   │   ├── command.go          # 直接启动子进程并透传标准流
+│   │   ├── pipeline.go         # 原生 OS 管道连接（真实 *os.File 直传保留 TTY）
+│   │   └── runtime.go          # 退出码边界与 250 协议切目录
+│   ├── fsutil/
+│   │   ├── file.go             # 同目录临时文件 + Sync + 原子替换
+│   │   ├── lock.go             # gofrs/flock 跨进程文件锁
+│   │   ├── lock_test.go        # 子进程锁互斥测试
+│   │   ├── platform_unix.go    # Unix 原子替换与 EXDEV 跨卷判定
+│   │   └── platform_windows.go # Windows 运行中 exe 替换/删除与跨卷判定
+│   └── registry/
+│       └── registry.go         # 命令自注册表（Spec / Register / All / ConfigDocs）
+├── scripts/
+│   ├── install.ps1             # Windows 在线安装引导脚本
+│   └── install.sh              # Unix 在线安装引导脚本
+├── tests/
+│   └── e2e_test.go             # 真实 bash/zsh/fish/pwsh 端到端集成测试
+├── Makefile
+├── go.mod
+├── go.sum
+└── main.go
+```

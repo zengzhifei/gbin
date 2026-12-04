@@ -1,0 +1,104 @@
+# gbin
+
+跨平台命令行效率工具集，支持 macOS、Linux 与 Windows，单个可执行文件即可运行。
+
+## 安装方式
+
+### 1. 一键脚本安装（通过 GitHub Release）
+
+**macOS / Linux：**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/zengzhifei/gbin/main/scripts/install.sh | sh
+```
+
+**Windows PowerShell：**
+
+```powershell
+irm https://raw.githubusercontent.com/zengzhifei/gbin/main/scripts/install.ps1 | iex
+```
+
+> 可通过环境变量 `GBIN_VERSION=vX.Y.Z`（或 PowerShell 参数 `-Version vX.Y.Z`）指定安装版本，默认安装最新 Release，并自动校验 SHA-256。
+
+### 2. 从源码构建安装
+
+```sh
+make build                     # 编译生成 dist/gbin
+./dist/gbin install --dry-run  # 可选：预览安装计划，不修改文件
+./dist/gbin install            # 安装到 ~/.gbin 并写入 Shell 启动文件
+```
+
+安装完成后，按终端高亮打印的 `source` 命令执行即可在当前终端立即生效（例如 zsh 执行 `source ~/.gbin/shell/init.zsh`），之后新开终端会自动加载。
+
+可选安装参数：
+- `--shell bash|zsh|fish|powershell|none`：指定目标 Shell（默认 `auto` 自动识别）
+- `--profile PATH`：指定写入加载代码的 Shell 启动文件
+
+### 3. 卸载
+
+```sh
+gbin uninstall --dry-run   # 预览卸载计划
+gbin uninstall             # 删除受管二进制、软链、补全和启动文件区块
+```
+
+卸载会完整保留你的配置文件 `~/.gbin_config.yml` 和历史数据 `~/.gbin/state/`。
+
+## 使用方法
+
+- **macOS / Linux**：支持 `gbin <命令>`（如 `gbin scd`）和 `<命令>-go`（如 `scd-go`）两种调用方式，并自动安装命令行 Tab 补全。
+- **Windows**：使用 `gbin <命令>` 调用，并自动安装 PowerShell 补全。
+
+### saferm
+
+```sh
+gbin saferm ./file.txt ./dir        # 移入回收站
+gbin saferm -rf ./dir               # 兼容 rm -rf 参数（-f 忽略不存在文件）
+gbin saferm --raw ./temp.log        # 跳过回收站直接永久删除
+gbin saferm list                    # 查看回收站列表与 ID
+gbin saferm restore <ID>            # 恢复到原路径（不覆盖已有文件）
+gbin saferm clean --ago 7           # 预览 7 天前的过期回收项
+gbin saferm clean --ago 7 --apply   # 永久清理过期回收项
+```
+
+### scd
+
+```sh
+gbin scd ./project                  # 进入目录并记录访问历史
+gbin scd github/gbin                # 多段路径关键词匹配并直接切换目录
+gbin scd --list 0                   # 查看全部目录历史与 ID
+gbin scd --query project            # 按关键词筛选历史记录
+gbin scd set-count 1 20             # 调整指定记录权重
+gbin scd --delete 1                 # 删除指定历史记录
+```
+
+### runcmd
+
+```sh
+gbin runcmd list                    # 查看已配置的任务列表
+gbin runcmd --dry-run logs host 100 # 预览替换参数后的命令计划（不实际执行）
+gbin runcmd logs host 100 app       # 按顺序替换占位符 {} 并执行（支持原生管道与交互）
+```
+
+### 别名管理（`gbin alias`）
+
+```sh
+gbin alias list                     # 查看当前全部别名（等价于 gbin alias）
+gbin alias set s -- scd             # 为内部命令创建别名（保留切目录能力）
+gbin alias set rmf saferm -rf       # 也可省略 --，透传默认参数
+gbin alias set gt -- git status     # 为外部命令创建原生 Shell 函数别名
+gbin alias rm gt                    # 删除别名
+```
+
+在已安装 Shell 集成的终端中执行 `gbin alias set` 或 `gbin alias rm` 后会自动重载配置，当前终端立即生效。
+
+### 配置管理（`gbin config`）
+
+```sh
+gbin config path                    # 查看配置文件路径（~/.gbin_config.yml）
+gbin config show                    # 查看当前完整配置
+gbin config show runcmd             # 查看指定命令的当前配置
+gbin config example                 # 查看所有命令的配置格式示例与中文说明
+gbin config example runcmd          # 查看指定命令的配置格式示例
+```
+
+修改 `~/.gbin_config.yml` 后立即生效，无需重启终端。

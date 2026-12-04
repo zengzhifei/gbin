@@ -1,0 +1,94 @@
+package installer
+
+import (
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/spf13/cobra"
+)
+
+func TestResolveAliasesAndShellGeneration(t *testing.T) {
+	defs := map[string][]string{
+		"a":  {"b", "tail"},
+		"b":  {"scd", "--list", "10"},
+		"gt": {"git", "status"},
+	}
+	builtins := map[string]bool{"scd": true, "saferm": true, "runcmd": true}
+
+	resolved, err := ResolveAliases(defs, builtins)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resolved) != 3 {
+		t.Fatalf("expected 3 resolved aliases, got %d", len(resolved))
+	}
+	if resolved[0].Name != "a" || !resolved[0].Internal || strings.Join(resolved[0].Args, " ") != "scd --list 10 tail" {
+		t.Fatalf("alias a = %+v", resolved[0])
+	}
+	if resolved[2].Name != "gt" || resolved[2].Internal || strings.Join(resolved[2].Args, " ") != "git status" {
+		t.Fatalf("alias gt = %+v", resolved[2])
+	}
+
+	// 循环引用必须报错
+	if _, err := ResolveAliases(map[string][]string{"a": {"b"}, "b": {"a"}}, builtins); err == nil {
+		t.Fatal("cycle allowed")
+	}
+	// 不允许覆盖内置业务命令或保留框架命令（包括 alias 自身）
+	if _, err := ResolveAliases(map[string][]string{"scd": {"runcmd"}}, builtins); err == nil {
+		t.Fatal("alias overrides builtin")
+	}
+	if _, err := ResolveAliases(map[string][]string{"install": {"scd"}}, builtins); err == nil {
+		t.Fatal("alias overrides reserved")
+	}
+	if _, err := ResolveAliases(map[string][]string{"alias": {"scd"}}, builtins); err == nil {
+		t.Fatal("alias overrides alias")
+	}
+	// 不允许指向框架命令
+	if _, err := ResolveAliases(map[string][]string{"bad": {"uninstall"}}, builtins); err == nil {
+		t.Fatal("alias targets framework command")
+	}
+
+	// 验证四套 Shell 的原生别名函数、alias 自动重载分支与 PowerShell init.ps1 扩展名
+	root := &cobra.Command{Use: "gbin"}
+	root.CompletionOptions.DisableDefaultCmd = true
+	scd := &cobra.Command{
+		Use:         "scd [dir]",
+		Annotations: map[string]string{"shell-action": "cd"},
+		Run:         func(*cobra.Command, []string) {},
+	}
+	root.AddCommand(scd)
+
+	for _, tc := range []struct {
+		shell      string
+		ext        string
+		wantInt    string
+		wantExt    string
+		wantReload string
+	}{
+		{"bash", "bash", "a() { gbin 'scd' '--list' '10' 'tail' \"$@\"; }", "gt() { 'git' 'status' \"$@\"; }", "alias)"},
+		{"zsh", "zsh", "a() { gbin 'scd' '--list' '10' 'tail' \"$@\"; }", "gt() { 'git' 'status' \"$@\"; }", "alias)"},
+		{"fish", "fish", "gbin 'scd' '--list' '10' 'tail' $argv", "'git' 'status' $argv", "case alias"},
+		{"powershell", "ps1", "function global:a { gbin 'scd' '--list' '10' 'tail' @args }", "function global:gt { & 'git' 'status' @args }", "'alias' {"},
+	} {
+		files, err := shellFiles("/tmp/gbin", tc.shell, tc.shell == "powershell", root, []*cobra.Command{scd}, resolved)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.shell, err)
+		}
+		initKey := filepath.Join("shell", "init."+tc.ext)
+		initData, ok := files[initKey]
+		if !ok {
+			t.Fatalf("%s missing %s; keys=%v", tc.shell, initKey, files)
+		}
+		text := string(initData)
+		if !strings.Contains(text, tc.wantInt) {
+			t.Fatalf("%s missing internal alias %q in:\n%s", tc.shell, tc.wantInt, text)
+		}
+		if !strings.Contains(text, tc.wantExt) {
+			t.Fatalf("%s missing external alias %q in:\n%s", tc.shell, tc.wantExt, text)
+		}
+		if !strings.Contains(text, tc.wantReload) {
+			t.Fatalf("%s missing alias auto-reload branch %q in:\n%s", tc.shell, tc.wantReload, text)
+		}
+	}
+}

@@ -1,0 +1,22 @@
+# 示例配置：按需复制到 ~/.gbin_config.yml，本文件不会自动加载。
+# 也可随时执行 "gbin config example [命令名]" 在终端离线查看配置格式。
+
+# 不配置此项时使用 ~/.gbin/state/scd.json；支持 GBIN_SCD_HISTORY_FILE 环境变量与 --history-file 选项覆盖。
+scd:
+  history_file: /absolute/path/to/scd.json
+
+# {} 按所有步骤从左到右依次消耗值，可出现在参数中间；插值不会再次解释。
+# 任务名完整保留大小写与点号（.）。
+runcmd:
+  # 单条命令：数组首项是程序名，后续每项是一个参数。
+  logs: [ssh, "{}", tail, -n, "{}", "/var/log/{}.log"]
+  copy: [scp, "{}", "{}:/tmp/{}.tar.gz"]
+  # 原生管道：上一段的标准输出直接传给下一段，不需要 Shell，保留终端 TTY 能力。
+  changes:
+    pipeline:
+      - [git, diff, "{}"]
+      - [git, hash-object, --stdin]
+  # 多步骤按顺序执行，也可以在步骤中加入 pipeline 对象。
+  build:
+    - [go, fmt, ./...]
+    - [go, build, ./...]
