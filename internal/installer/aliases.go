@@ -71,6 +71,7 @@ func ResolveAliases(defs map[string][]string, builtins map[string]bool) ([]Resol
 		"completion": true,
 		"install":    true,
 		"uninstall":  true,
+		"update":     true,
 		"config":     true,
 		"alias":      true,
 		"gbin":       true,

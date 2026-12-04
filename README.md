@@ -26,7 +26,17 @@ make build                     # 编译生成 dist/gbin
 - `--shell bash|zsh|fish|none`：指定目标 Shell（默认 `auto` 自动识别）
 - `--profile PATH`：指定写入加载代码的 Shell 启动文件
 
-### 3. 卸载
+### 3. 更新
+
+```sh
+gbin update                  # 自动检查、校验 SHA-256 并更新到最新 Release
+gbin update --check          # 仅检查是否有新版本
+gbin update --version v1.0.0 # 更新或回退到指定版本
+```
+
+> 默认从 `zengzhifei/gbin` 的 GitHub Release 下载，可通过环境变量 `GBIN_RELEASE_BASE_URL` 指定镜像前缀，或用 `GBIN_REPO` 指定仓库。
+
+### 4. 卸载
 
 ```sh
 gbin uninstall --dry-run   # 预览卸载计划

@@ -81,6 +81,7 @@ func newRoot(version string) (*cobra.Command, error) {
 		Alias(home, root, business),
 		Install(home, root, business),
 		Uninstall(home),
+		Update(home, version),
 		Config(business),
 	}
 	for _, cmd := range manage {
@@ -97,6 +98,7 @@ func businessCommands(root *cobra.Command) []*cobra.Command {
 		"help":      true,
 		"install":   true,
 		"uninstall": true,
+		"update":    true,
 		"config":    true,
 		"alias":     true,
 	}

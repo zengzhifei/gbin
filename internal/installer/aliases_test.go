@@ -41,6 +41,9 @@ func TestResolveAliasesAndShellGeneration(t *testing.T) {
 	if _, err := ResolveAliases(map[string][]string{"install": {"scd"}}, builtins); err == nil {
 		t.Fatal("alias overrides reserved")
 	}
+	if _, err := ResolveAliases(map[string][]string{"update": {"scd"}}, builtins); err == nil {
+		t.Fatal("alias overrides update")
+	}
 	if _, err := ResolveAliases(map[string][]string{"alias": {"scd"}}, builtins); err == nil {
 		t.Fatal("alias overrides alias")
 	}

@@ -6,7 +6,7 @@
 
 | 目录 | 职责 |
 |---|---|
-| `internal/cli` | 命令树组装与框架管理子命令（`root`、`alias`、`config`、`install`、`uninstall`） |
+| `internal/cli` | 命令树组装与框架管理子命令（`root`、`alias`、`config`、`install`、`uninstall`、`update`） |
 | `internal/installer` | 安装清单、三套 Shell 适配器生成、别名存储与循环校验 |
 | `internal/config` | 通用按节 `yaml.v3` 用户配置读取（`LoadSection` / `LoadRaw`）、路径定位与 YAML 格式化 |
 | `internal/executil` | 进程退出码运行时、父 Shell 切目录协议、外部命令与原生 TTY 管道执行 |
@@ -38,13 +38,16 @@ gbin/
 │   │   ├── install.go          # gbin install 入口
 │   │   ├── root.go             # 命令树组装与同名快捷入口分发
 │   │   ├── root_test.go        # 验证自注册命令与 commands/*.go 一致及 help 输出
-│   │   └── uninstall.go        # gbin uninstall 入口
+│   │   ├── uninstall.go        # gbin uninstall 入口
+│   │   └── update.go           # gbin update 自更新入口
 │   ├── installer/
 │   │   ├── aliases.go          # aliases.json 持久化、校验、DFS 循环检测、内外部分类
 │   │   ├── aliases_test.go     # 别名展开与多 Shell 原生函数生成测试
 │   │   ├── installer.go        # 清单校验、增量写入、冲突保护与卸载
 │   │   ├── installer_test.go   # 安装、幂等、冲突保护与卸载测试
-│   │   └── shell.go            # 生成 bash/zsh/fish 适配器、原生别名函数与补全
+│   │   ├── shell.go            # 生成 bash/zsh/fish 适配器、原生别名函数与补全
+│   │   ├── update.go           # Release 版本检查、SHA-256 校验与解压自更新
+│   │   └── update_test.go      # 基于 httptest 的离线自更新单测
 │   ├── config/
 │   │   ├── config.go           # 通用 yaml.v3 按节解码（LoadRaw / LoadSection / FormatYAML）
 │   │   └── config_test.go      # YAML 按节解析、键名大小写/点号保留与格式化测试
