@@ -27,7 +27,12 @@ jobs:
         run: |
           go mod tidy
           git diff --exit-code -- go.mod go.sum
-          test -z "$(gofmt -l .)"
+          out="$(gofmt -l .)"
+          if [ -n "$out" ]; then
+            echo "Unformatted Go files:"
+            echo "$out"
+            exit 1
+          fi
       - name: Check Unix bootstrap syntax
         if: runner.os != 'Windows'
         run: sh -n scripts/install.sh
