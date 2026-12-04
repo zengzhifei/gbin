@@ -89,5 +89,25 @@ func TestResolveAliasesAndShellGeneration(t *testing.T) {
 		if !strings.Contains(text, tc.wantReload) {
 			t.Fatalf("%s missing alias auto-reload branch %q in:\n%s", tc.shell, tc.wantReload, text)
 		}
+		switch tc.shell {
+		case "bash":
+			if !strings.Contains(text, "_gbin_alias_a()") || !strings.Contains(text, "complete -o default -F _gbin_alias_a") {
+				t.Fatalf("bash missing internal alias completion in:\n%s", text)
+			}
+			if strings.Contains(text, "_gbin_alias_gt") {
+				t.Fatalf("bash should not register completion for external alias gt:\n%s", text)
+			}
+		case "zsh":
+			if !strings.Contains(text, "_gbin_alias_a()") || !strings.Contains(text, "compdef _gbin_alias_a 'a'") {
+				t.Fatalf("zsh missing internal alias completion in:\n%s", text)
+			}
+			if !strings.Contains(text, "_gbin_alias_gt()") || !strings.Contains(text, "compdef _gbin_alias_gt 'gt'") {
+				t.Fatalf("zsh missing external alias completion in:\n%s", text)
+			}
+		case "fish":
+			if !strings.Contains(text, "complete -c 'a' -w") || !strings.Contains(text, "complete -c 'gt' -w") {
+				t.Fatalf("fish missing alias completion wrappers in:\n%s", text)
+			}
+		}
 	}
 }

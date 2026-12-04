@@ -40,6 +40,7 @@ func execute(ctx context.Context, version string) error {
 			// 把匹配命令从 gbin 根节点摘下，作为本次入口。它的子命令和运行钩子仍保留。
 			root.RemoveCommand(cmd)
 			cmd.GroupID = ""
+			cmd.CompletionOptions.DisableDefaultCmd = true
 			cmd.SilenceUsage, cmd.SilenceErrors = true, true
 			cmd.SetArgs(os.Args[1:])
 			return cmd.ExecuteContext(ctx)

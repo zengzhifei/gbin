@@ -71,6 +71,8 @@ scd -l 0
 scd __complete set-count ''
 saferm __complete ''
 gbin __complete scd ''
+case "$(scd --help)" in *completion*) echo "UNEXPECTED_COMPLETION"; exit 1 ;; esac
+case "$(saferm --help)" in *completion*) echo "UNEXPECTED_COMPLETION"; exit 1 ;; esac
 `
 			flags := []string{"--noprofile", "--norc"}
 			if shell == "zsh" {
@@ -88,6 +90,8 @@ scd -l 0
 scd __complete set-count ''
 saferm __complete ''
 gbin __complete scd ''
+if string match -q '*completion*' (scd --help | string collect); echo "UNEXPECTED_COMPLETION"; exit 1; end
+if string match -q '*completion*' (saferm --help | string collect); echo "UNEXPECTED_COMPLETION"; exit 1; end
 `
 			}
 			args := append(flags, "-c", script)
@@ -187,6 +191,30 @@ if command -v s >/dev/null 2>&1; then echo STALE_ALIAS; exit 1; fi
 printf 'stream-data\n' | passthrough
 gbin alias list
 `
+			if shell == "bash" {
+				script += `
+complete -p hop
+if ! declare -F _init_completion >/dev/null && ! declare -F _get_comp_words_by_ref >/dev/null; then
+  _get_comp_words_by_ref() {
+    cur="${COMP_WORDS[COMP_CWORD]}"
+    prev="${COMP_WORDS[COMP_CWORD-1]-}"
+    words=("${COMP_WORDS[@]}")
+    cword="$COMP_CWORD"
+  }
+fi
+COMP_WORDS=(hop set-c)
+COMP_CWORD=1
+_gbin_alias_hop
+printf 'BASH_COMPREPLY=%s\n' "${COMPREPLY[*]}"
+if complete -p s >/dev/null 2>&1; then echo STALE_COMPLETION; exit 1; fi
+`
+			} else if shell == "zsh" {
+				script += `
+printf 'ZSH_HOP_COMP=%s\n' "${_comps[hop]-}"
+printf 'ZSH_PASS_COMP=%s\n' "${_comps[passthrough]-}"
+if [[ -n "${_comps[s]-}" ]]; then echo STALE_COMPLETION; exit 1; fi
+`
+			}
 			flags := []string{"--noprofile", "--norc"}
 			if shell == "zsh" {
 				flags = []string{"-f"}
@@ -198,13 +226,19 @@ gbin alias list
 			if e != nil {
 				t.Fatalf("shell %s %v", out, e)
 			}
-			for _, want := range []string{"ALIAS=" + target, "SHORT=" + target, "RELOADED=" + target, "stream-data\n", "hop\tscd", "passthrough\tcat"} {
+			wants := []string{"ALIAS=" + target, "SHORT=" + target, "RELOADED=" + target, "stream-data\n", "hop\tscd", "passthrough\tcat"}
+			if shell == "bash" {
+				wants = append(wants, "_gbin_alias_hop", "BASH_COMPREPLY=set-count")
+			} else if shell == "zsh" {
+				wants = append(wants, "ZSH_HOP_COMP=_gbin_alias_hop", "ZSH_PASS_COMP=_gbin_alias_passthrough")
+			}
+			for _, want := range wants {
 				if !strings.Contains(string(out), want) {
 					t.Fatalf("missing %q in %s", want, out)
 				}
 			}
-			if strings.Contains(string(out), "STALE_ALIAS") {
-				t.Fatalf("stale alias s was not removed after alias rm: %s", out)
+			if strings.Contains(string(out), "STALE_ALIAS") || strings.Contains(string(out), "STALE_COMPLETION") {
+				t.Fatalf("stale alias or completion remained after alias rm: %s", out)
 			}
 		})
 	}
