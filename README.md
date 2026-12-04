@@ -1,24 +1,16 @@
 # gbin
 
-跨平台命令行效率工具集，支持 macOS、Linux 与 Windows，单个可执行文件即可运行。
+跨平台命令行效率工具集，支持 macOS 与 Linux，单个可执行文件即可运行。
 
 ## 安装方式
 
 ### 1. 一键脚本安装（通过 GitHub Release）
 
-**macOS / Linux：**
-
 ```sh
 curl -fsSL https://raw.githubusercontent.com/zengzhifei/gbin/main/scripts/install.sh | sh
 ```
 
-**Windows PowerShell：**
-
-```powershell
-irm https://raw.githubusercontent.com/zengzhifei/gbin/main/scripts/install.ps1 | iex
-```
-
-> 可通过环境变量 `GBIN_VERSION=vX.Y.Z`（或 PowerShell 参数 `-Version vX.Y.Z`）指定安装版本，默认安装最新 Release，并自动校验 SHA-256。
+> 可通过环境变量 `GBIN_VERSION=vX.Y.Z` 指定安装版本，默认安装最新 Release，并自动校验 SHA-256。
 
 ### 2. 从源码构建安装
 
@@ -31,7 +23,7 @@ make build                     # 编译生成 dist/gbin
 安装完成后，按终端高亮打印的 `source` 命令执行即可在当前终端立即生效（例如 zsh 执行 `source ~/.gbin/shell/init.zsh`），之后新开终端会自动加载。
 
 可选安装参数：
-- `--shell bash|zsh|fish|powershell|none`：指定目标 Shell（默认 `auto` 自动识别）
+- `--shell bash|zsh|fish|none`：指定目标 Shell（默认 `auto` 自动识别）
 - `--profile PATH`：指定写入加载代码的 Shell 启动文件
 
 ### 3. 卸载
@@ -45,8 +37,7 @@ gbin uninstall             # 删除受管二进制、软链、补全和启动文
 
 ## 使用方法
 
-- **macOS / Linux**：支持 `gbin <命令>`（如 `gbin scd`）和 `<命令>-go`（如 `scd-go`）两种调用方式，并自动安装命令行 Tab 补全。
-- **Windows**：使用 `gbin <命令>` 调用，并自动安装 PowerShell 补全。
+支持 `gbin <命令>`（如 `gbin scd`）和直接调用 `<命令>`（如 `scd`、`saferm`、`runcmd`）两种方式，并自动安装命令行 Tab 补全。
 
 ### saferm
 

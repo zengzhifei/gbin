@@ -5,7 +5,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 
@@ -67,30 +66,28 @@ func TestInstallDryRunIdempotencyConflictAndUninstall(t *testing.T) {
 	if err := run(); err != nil {
 		t.Fatal(err)
 	}
-	// 原生 Shell 别名不创建 bin/<alias>-go 软链
-	if _, err := os.Lstat(filepath.Join(home, "bin", "s-go")); !os.IsNotExist(err) {
+	// 原生 Shell 别名不创建 bin/<alias> 软链
+	if _, err := os.Lstat(filepath.Join(home, "bin", "s")); !os.IsNotExist(err) {
 		t.Fatal("unexpected alias symlink created")
 	}
-	if runtime.GOOS != "windows" {
-		link := filepath.Join(home, "bin", "saferm-go")
-		if target, err := os.Readlink(link); err != nil || target != "gbin" {
-			t.Fatalf("symlink: %q %v", target, err)
-		}
-		if err := os.Remove(link); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(link, []byte("foreign"), 0600); err != nil {
-			t.Fatal(err)
-		}
-		if err := run(); err == nil {
-			t.Fatal("foreign file overwritten")
-		}
-		if err := os.Remove(link); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Symlink("gbin", link); err != nil {
-			t.Fatal(err)
-		}
+	link := filepath.Join(home, "bin", "saferm")
+	if target, err := os.Readlink(link); err != nil || target != "gbin" {
+		t.Fatalf("symlink: %q %v", target, err)
+	}
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(link, []byte("foreign"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(); err == nil {
+		t.Fatal("foreign file overwritten")
+	}
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("gbin", link); err != nil {
+		t.Fatal(err)
 	}
 	if err := Uninstall(home, false, io.Discard); err != nil {
 		t.Fatal(err)
@@ -111,16 +108,9 @@ func TestModifiedShellBlockProtected(t *testing.T) {
 	if _, err := updateBlock(modified, block, ""); err == nil {
 		t.Fatal("modified profile block removed")
 	}
-	psBlock := profileBlock("/tmp/gbin", "powershell")
-	if !strings.Contains(psBlock, "init.ps1") {
-		t.Fatalf("powershell profile block must reference init.ps1: %q", psBlock)
-	}
 }
 
 func TestSymlinkedProfileRemainsSymlink(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("Windows symlinks require privileges")
-	}
 	base := t.TempDir()
 	actual := filepath.Join(base, "dotfiles", "zshrc")
 	if err := os.MkdirAll(filepath.Dir(actual), 0700); err != nil {
@@ -170,7 +160,7 @@ func TestReinstallRemovesRetiredEntries(t *testing.T) {
 	if err := Install(opts, root, business[1:], nil, io.Discard); err != nil {
 		t.Fatal(err)
 	}
-	for _, relative := range []string{"bin/saferm-go", "shell/completion-saferm-go.bash"} {
+	for _, relative := range []string{"bin/saferm", "shell/completion-saferm.bash"} {
 		if _, err := os.Lstat(filepath.Join(opts.Home, filepath.FromSlash(relative))); !os.IsNotExist(err) {
 			t.Fatalf("retired entry remains: %s %v", relative, err)
 		}
@@ -184,24 +174,15 @@ func TestReinstallRemovesRetiredEntries(t *testing.T) {
 func TestInstallCompletionOutput(t *testing.T) {
 	home := filepath.Join("/tmp", "gbin-home")
 	spaceHome := filepath.Join("/tmp", "my gbin")
-	wantZsh := "source " + filepath.Join(home, "shell", "init.zsh")
-	wantBash := "source " + filepath.Join(home, "shell", "init.bash")
-	wantFish := "source " + filepath.Join(home, "shell", "init.fish")
-	if runtime.GOOS == "windows" {
-		wantZsh = "source " + quoteSH(filepath.Join(home, "shell", "init.zsh"))
-		wantBash = "source " + quoteSH(filepath.Join(home, "shell", "init.bash"))
-		wantFish = "source " + quoteFish(filepath.Join(home, "shell", "init.fish"))
-	}
 	cases := []struct {
 		name  string
 		home  string
 		shell string
 		want  string
 	}{
-		{"zsh", home, "zsh", wantZsh},
-		{"bash", home, "bash", wantBash},
-		{"fish", home, "fish", wantFish},
-		{"powershell", home, "powershell", ". " + quotePS(filepath.Join(home, "shell", "init.ps1"))},
+		{"zsh", home, "zsh", "source " + filepath.Join(home, "shell", "init.zsh")},
+		{"bash", home, "bash", "source " + filepath.Join(home, "shell", "init.bash")},
+		{"fish", home, "fish", "source " + filepath.Join(home, "shell", "init.fish")},
 		{"none", home, "none", ""},
 		{"zsh with space", spaceHome, "zsh", "source " + quoteSH(filepath.Join(spaceHome, "shell", "init.zsh"))},
 		{"fish with space", spaceHome, "fish", "source " + quoteFish(filepath.Join(spaceHome, "shell", "init.fish"))},

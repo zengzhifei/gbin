@@ -49,7 +49,7 @@ func TestResolveAliasesAndShellGeneration(t *testing.T) {
 		t.Fatal("alias targets framework command")
 	}
 
-	// 验证四套 Shell 的原生别名函数、alias 自动重载分支与 PowerShell init.ps1 扩展名
+	// 验证三套 Shell（bash/zsh/fish）的原生别名函数与 alias 自动重载分支
 	root := &cobra.Command{Use: "gbin"}
 	root.CompletionOptions.DisableDefaultCmd = true
 	scd := &cobra.Command{
@@ -69,9 +69,8 @@ func TestResolveAliasesAndShellGeneration(t *testing.T) {
 		{"bash", "bash", "a() { gbin 'scd' '--list' '10' 'tail' \"$@\"; }", "gt() { 'git' 'status' \"$@\"; }", "alias)"},
 		{"zsh", "zsh", "a() { gbin 'scd' '--list' '10' 'tail' \"$@\"; }", "gt() { 'git' 'status' \"$@\"; }", "alias)"},
 		{"fish", "fish", "gbin 'scd' '--list' '10' 'tail' $argv", "'git' 'status' $argv", "case alias"},
-		{"powershell", "ps1", "function global:a { gbin 'scd' '--list' '10' 'tail' @args }", "function global:gt { & 'git' 'status' @args }", "'alias' {"},
 	} {
-		files, err := shellFiles("/tmp/gbin", tc.shell, tc.shell == "powershell", root, []*cobra.Command{scd}, resolved)
+		files, err := shellFiles("/tmp/gbin", tc.shell, root, []*cobra.Command{scd}, resolved)
 		if err != nil {
 			t.Fatalf("%s: %v", tc.shell, err)
 		}

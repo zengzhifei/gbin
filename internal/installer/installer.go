@@ -19,10 +19,6 @@ import (
 	"github.com/zengzhifei/gbin/internal/fsutil"
 )
 
-// CommandSuffix 是评估重构命令期间使用的临时统一后缀。
-// 临时统一后缀集中在此处，便于测试阶段与已有同名工具并存；后续移除不需要修改每个命令。
-const CommandSuffix = "-go"
-
 // Options 表示安装配置。Home 指向 ~/.gbin，Profile 指 Shell 启动文件，DryRun 只显示计划。
 type Options struct {
 	Home, Shell, Profile string
@@ -47,12 +43,6 @@ type manifest struct {
 	Profiles []profileRecord        `json:"profiles,omitempty"`
 }
 
-func executableName(windows bool) string {
-	if windows {
-		return "gbin.exe"
-	}
-	return "gbin"
-}
 func hash(data []byte) string { sum := sha256.Sum256(data); return hex.EncodeToString(sum[:]) }
 
 func loadManifest(home string) (manifest, error) {
@@ -97,20 +87,16 @@ func matches(path string, record managedFile) bool {
 func shellAndProfile(opts Options) (string, string, error) {
 	shell := opts.Shell
 	if shell == "auto" || shell == "" {
-		if runtime.GOOS == "windows" {
-			shell = "powershell"
-		} else {
-			shell = filepath.Base(os.Getenv("SHELL"))
-			if shell == "." || shell == "" {
-				shell = "bash"
-			}
+		shell = filepath.Base(os.Getenv("SHELL"))
+		if shell == "." || shell == "" {
+			shell = "bash"
 		}
 	}
 	if shell == "none" {
 		return shell, "", nil
 	}
-	if shell != "bash" && shell != "zsh" && shell != "fish" && shell != "powershell" {
-		return "", "", fmt.Errorf("unsupported shell %q; choose bash, zsh, fish, powershell or none", shell)
+	if shell != "bash" && shell != "zsh" && shell != "fish" {
+		return "", "", fmt.Errorf("unsupported shell %q; choose bash, zsh, fish or none", shell)
 	}
 	if opts.Profile != "" {
 		profile, err := filepath.Abs(opts.Profile)
@@ -140,12 +126,6 @@ func shellAndProfile(opts Options) (string, string, error) {
 			dir = filepath.Join(home, ".config")
 		}
 		profile = filepath.Join(dir, "fish", "config.fish")
-	case "powershell":
-		if runtime.GOOS == "windows" {
-			profile = filepath.Join(home, "Documents", "PowerShell", "Microsoft.PowerShell_profile.ps1")
-		} else {
-			profile = filepath.Join(home, ".config", "powershell", "Microsoft.PowerShell_profile.ps1")
-		}
 	}
 	profile, err := resolveProfile(profile)
 	return shell, profile, err
@@ -182,24 +162,21 @@ func Install(opts Options, root *cobra.Command, business []*cobra.Command, alias
 	if err != nil {
 		return err
 	}
-	windows := runtime.GOOS == "windows"
-	binaryName := filepath.Join("bin", executableName(windows))
+	binaryName := filepath.Join("bin", "gbin")
 	files := map[string][]byte{binaryName: binary}
 	links := map[string]string{}
-	if !windows {
-		for _, cmd := range business {
-			if strings.ContainsAny(cmd.Name(), "/\\ \t\n") || cmd.Name() == "" {
-				return fmt.Errorf("invalid command name %q", cmd.Name())
-			}
-			links[filepath.Join("bin", cmd.Name()+CommandSuffix)] = "gbin"
+	for _, cmd := range business {
+		if strings.ContainsAny(cmd.Name(), "/\\ \t\n") || cmd.Name() == "" {
+			return fmt.Errorf("invalid command name %q", cmd.Name())
 		}
+		links[filepath.Join("bin", cmd.Name())] = "gbin"
 	}
 	shell, profile, err := shellAndProfile(opts)
 	if err != nil {
 		return err
 	}
 	if shell != "none" {
-		generated, err := shellFiles(opts.Home, shell, windows, root, business, aliases)
+		generated, err := shellFiles(opts.Home, shell, root, business, aliases)
 		if err != nil {
 			return err
 		}
@@ -475,11 +452,7 @@ func reloadFiles(home string, root *cobra.Command, business []*cobra.Command, al
 	profile := m.Profile
 	if shell == "" {
 		shell = "none"
-		for _, candidate := range []string{"bash", "zsh", "fish", "powershell"} {
-			if _, ok := m.Files[filepath.Join("shell", "init."+shellExt(candidate))]; ok {
-				shell = candidate
-				break
-			}
+		for _, candidate := range []string{"bash", "zsh", "fish"} {
 			if _, ok := m.Files[filepath.Join("shell", "init."+candidate)]; ok {
 				shell = candidate
 				break

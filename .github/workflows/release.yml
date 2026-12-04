@@ -26,26 +26,20 @@ jobs:
           VERSION: ${{ github.ref_name }}
         run: |
           mkdir -p dist
-          for os in darwin linux windows; do
+          for os in darwin linux; do
             for arch in amd64 arm64; do
               name="gbin_${VERSION}_${os}_${arch}"
               mkdir -p "dist/$name"
-              binary=gbin
-              if [ "$os" = windows ]; then binary=gbin.exe; fi
-              GOOS="$os" GOARCH="$arch" CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.version=$VERSION" -o "dist/$name/$binary" .
+              GOOS="$os" GOARCH="$arch" CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.version=$VERSION" -o "dist/$name/gbin" .
               cp README.md "dist/$name/"
               cp -R docs "dist/$name/"
               mkdir -p "dist/$name/configs"
               cp configs/example.yml "dist/$name/configs/"
-              if [ "$os" = windows ]; then
-                (cd dist && zip -qr "$name.zip" "$name")
-              else
-                tar -czf "dist/$name.tar.gz" -C dist "$name"
-              fi
+              tar -czf "dist/$name.tar.gz" -C dist "$name"
               rm -rf "dist/$name"
             done
           done
-          (cd dist && sha256sum *.tar.gz *.zip > checksums.txt)
+          (cd dist && sha256sum *.tar.gz > checksums.txt)
       - uses: actions/upload-artifact@v4
         with:
           name: release-files

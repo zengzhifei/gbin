@@ -7,12 +7,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 )
 
-// 本文件编译真实二进制，在 bash/zsh/fish/pwsh 真实子进程中运行端到端集成测试。
+// 本文件编译真实二进制，在 bash/zsh/fish 真实子进程中运行端到端集成测试。
 var testBinary string
 
 func TestMain(m *testing.M) {
@@ -26,11 +25,7 @@ func TestMain(m *testing.M) {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	suffix := ""
-	if runtime.GOOS == "windows" {
-		suffix = ".exe"
-	}
-	testBinary = filepath.Join(dir, "gbin"+suffix)
+	testBinary = filepath.Join(dir, "gbin")
 	build := exec.Command("go", "build", "-o", testBinary, ".")
 	build.Dir = root
 	if out, err := build.CombinedOutput(); err != nil {
@@ -45,11 +40,8 @@ func TestMain(m *testing.M) {
 
 // Exercise the installed executable and generated adapters, not just Go helpers.
 func TestInstalledShellIntegration(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("POSIX shell integration; Windows installation is covered by installer tests")
-	}
 	binary := testBinary
-	for _, shell := range []string{"bash", "zsh", "fish", "pwsh"} {
+	for _, shell := range []string{"bash", "zsh", "fish"} {
 		t.Run(shell, func(t *testing.T) {
 			shellPath, err := exec.LookPath(shell)
 			if err != nil {
@@ -63,28 +55,21 @@ func TestInstalledShellIntegration(t *testing.T) {
 			}
 			profile := filepath.Join(home, "profile")
 			env := append(os.Environ(), "HOME="+home, "SHELL="+shellPath, "ZDOTDIR="+home)
-			installShell := shell
-			if shell == "pwsh" {
-				installShell = "powershell"
-			}
-			setup := exec.Command(binary, "install", "--shell", installShell, "--profile", profile)
+			setup := exec.Command(binary, "install", "--shell", shell, "--profile", profile)
 			setup.Env = env
 			if out, err := setup.CombinedOutput(); err != nil {
 				t.Fatalf("install: %s: %v", out, err)
-			}
-			if shell == "pwsh" {
-				t.Skip("PowerShell adapter uses line-based native output; exercised separately on Windows")
 			}
 			script := `set -e
 . "$1"
 gbin scd "$2"
 printf 'ROOT=%s\n' "$PWD"
 cd /
-scd-go "$2"
+scd "$2"
 printf 'SHORT=%s\n' "$PWD"
-scd-go -l 0
-scd-go __complete set-count ''
-saferm-go __complete ''
+scd -l 0
+scd __complete set-count ''
+saferm __complete ''
 gbin __complete scd ''
 `
 			flags := []string{"--noprofile", "--norc"}
@@ -97,11 +82,11 @@ gbin __complete scd ''
 if not gbin scd $argv[2]; exit 1; end
 printf 'ROOT=%s\n' "$PWD"
 cd /
-if not scd-go $argv[2]; exit 1; end
+if not scd $argv[2]; exit 1; end
 printf 'SHORT=%s\n' "$PWD"
-scd-go -l 0
-scd-go __complete set-count ''
-saferm-go __complete ''
+scd -l 0
+scd __complete set-count ''
+saferm __complete ''
 gbin __complete scd ''
 `
 			}
@@ -162,9 +147,6 @@ gbin __complete scd ''
 
 // 使用临时 HOME 安装并在真实父 Shell 中通过 gbin alias set/rm 管理别名，验证立即生效与清理。
 func TestAliasLifecycleInCurrentShell(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("POSIX adapter; Windows lifecycle is tested separately")
-	}
 	binary := testBinary
 	for _, shell := range []string{"bash", "zsh"} {
 		t.Run(shell, func(t *testing.T) {
@@ -191,7 +173,7 @@ gbin alias set up scd --list 10 >/dev/null
 s "$2"
 printf 'ALIAS=%s\n' "$PWD"
 cd /
-scd-go "$2"
+scd "$2"
 printf 'SHORT=%s\n' "$PWD"
 up >/dev/null
 gbin alias set hop -- scd >/dev/null
@@ -225,50 +207,5 @@ gbin alias list
 				t.Fatalf("stale alias s was not removed after alias rm: %s", out)
 			}
 		})
-	}
-}
-
-func TestWindowsInstalledLifecycle(t *testing.T) {
-	if runtime.GOOS != "windows" {
-		t.Skip("Windows native executable lifecycle")
-	}
-	base := t.TempDir()
-	home := filepath.Join(base, "user")
-	binary := testBinary
-	env := append(os.Environ(), "USERPROFILE="+home, "HOME="+home)
-	profile := filepath.Join(home, "profile.ps1")
-	run := func(exe string, args ...string) string {
-		t.Helper()
-		cmd := exec.Command(exe, args...)
-		cmd.Env = env
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("%s %v: %s: %v", exe, args, out, err)
-		}
-		return string(out)
-	}
-	run(binary, "install", "--shell", "powershell", "--profile", profile)
-	installed := filepath.Join(home, ".gbin", "bin", "gbin.exe")
-	run(installed, "install", "--shell", "powershell", "--profile", profile)
-	if _, err := os.Lstat(filepath.Join(home, ".gbin", "bin", "saferm-go")); !os.IsNotExist(err) {
-		t.Fatal("Windows shortcut was created")
-	}
-	if pwsh, err := exec.LookPath("pwsh"); err == nil {
-		target := filepath.Join(home, "quote' and spaces")
-		if err := os.Mkdir(target, 0700); err != nil {
-			t.Fatal(err)
-		}
-		script := exec.Command(pwsh, "-NoProfile", "-NonInteractive", "-Command", `. $env:GBIN_TEST_PROFILE; gbin scd $env:GBIN_TEST_TARGET; if ((Get-Location).Path -ne $env:GBIN_TEST_TARGET) { throw 'directory not changed' }; gbin __complete scd ''; if ($LASTEXITCODE -ne 0) { throw 'completion failed' }; gbin alias set s -- scd; if ($LASTEXITCODE -ne 0) { throw 'alias set failed' }; Set-Location -LiteralPath $env:USERPROFILE; s $env:GBIN_TEST_TARGET; if ((Get-Location).Path -ne $env:GBIN_TEST_TARGET) { throw 'alias directory not changed' }`)
-		script.Env = append(env, "GBIN_TEST_PROFILE="+profile, "GBIN_TEST_TARGET="+target)
-		if out, err := script.CombinedOutput(); err != nil {
-			t.Fatalf("PowerShell adapter: %s: %v", out, err)
-		}
-	}
-	run(installed, "uninstall")
-	if _, err := os.Stat(installed); !os.IsNotExist(err) {
-		t.Fatalf("executable remains: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(home, ".gbin_config.yml")); err != nil {
-		t.Fatal(err)
 	}
 }

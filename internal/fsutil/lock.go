@@ -10,7 +10,7 @@ import (
 	"github.com/gofrs/flock"
 )
 
-// WithLock 串行化跨进程的完整读改写，系统锁由 flock 处理 Unix/Windows 差异。
+// WithLock 串行化跨进程的完整读改写，使用 flock 获取跨进程系统锁。
 // 进程崩溃时操作系统会释放锁；磁盘上的空锁文件存在不代表仍被占用。
 func WithLock(path string, fn func() error) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {

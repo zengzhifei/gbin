@@ -3,17 +3,14 @@ package cli
 
 import (
 	"context"
-	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"github.com/spf13/cobra"
 
 	_ "github.com/zengzhifei/gbin/commands"
 	"github.com/zengzhifei/gbin/internal/config"
 	"github.com/zengzhifei/gbin/internal/executil"
-	"github.com/zengzhifei/gbin/internal/installer"
 	"github.com/zengzhifei/gbin/internal/registry"
 )
 
@@ -32,28 +29,21 @@ func execute(ctx context.Context, version string) error {
 	if err != nil {
 		return err
 	}
-	// 同一个二进制同时支持 gbin 子命令与 Unix 的带后缀快捷入口。
-	// os.Args[0] 是启动时使用的程序名：通过 scd-go 软链启动时，仍能识别该入口。
-	name := strings.TrimSuffix(filepath.Base(os.Args[0]), ".exe")
-	if name != "gbin" && strings.HasSuffix(name, installer.CommandSuffix) {
-		expected := strings.TrimSuffix(name, installer.CommandSuffix)
+	// 同一个二进制同时支持 gbin 子命令与同名快捷入口。
+	// os.Args[0] 是启动时使用的程序名：通过 scd 软链启动时，仍能识别该入口。
+	name := filepath.Base(os.Args[0])
+	if name != "gbin" {
 		for _, cmd := range businessCommands(root) {
-			if cmd.Name() != expected {
+			if cmd.Name() != name {
 				continue
 			}
 			// 把匹配命令从 gbin 根节点摘下，作为本次入口。它的子命令和运行钩子仍保留。
 			root.RemoveCommand(cmd)
 			cmd.GroupID = ""
-			use := strings.SplitN(cmd.Use, " ", 2)
-			cmd.Use = name
-			if len(use) == 2 {
-				cmd.Use += " " + use[1]
-			}
 			cmd.SilenceUsage, cmd.SilenceErrors = true, true
 			cmd.SetArgs(os.Args[1:])
 			return cmd.ExecuteContext(ctx)
 		}
-		return fmt.Errorf("unknown shortcut %q", name)
 	}
 	return root.ExecuteContext(ctx)
 }

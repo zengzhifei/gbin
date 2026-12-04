@@ -6,7 +6,7 @@ version=${GBIN_VERSION:-latest}
 case "$(uname -s)" in
   Darwin) os=darwin ;;
   Linux) os=linux ;;
-  *) echo 'Use install.ps1 on Windows.' >&2; exit 1 ;;
+  *) echo 'Unsupported OS: only macOS and Linux are supported.' >&2; exit 1 ;;
 esac
 case "$(uname -m)" in
   arm64|aarch64) arch=arm64 ;;

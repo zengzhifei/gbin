@@ -11,14 +11,6 @@ import (
 	"github.com/zengzhifei/gbin/internal/executil"
 )
 
-// shellExt 返回各 Shell 初始化与补全脚本的标准文件扩展名。
-func shellExt(shell string) string {
-	if shell == "powershell" {
-		return "ps1"
-	}
-	return shell
-}
-
 func needsShellQuote(path string) bool {
 	return strings.ContainsAny(path, " \t\n'\"\\$`~*?[](){};&|<>!")
 }
@@ -27,20 +19,17 @@ func needsShellQuote(path string) bool {
 func sourceCommand(home, shell string) string {
 	switch shell {
 	case "bash", "zsh":
-		path := filepath.Join(home, "shell", "init."+shellExt(shell))
+		path := filepath.Join(home, "shell", "init."+shell)
 		if needsShellQuote(path) {
 			return "source " + quoteSH(path)
 		}
 		return "source " + path
 	case "fish":
-		path := filepath.Join(home, "shell", "init."+shellExt(shell))
+		path := filepath.Join(home, "shell", "init."+shell)
 		if needsShellQuote(path) {
 			return "source " + quoteFish(path)
 		}
 		return "source " + path
-	case "powershell":
-		path := filepath.Join(home, "shell", "init."+shellExt(shell))
-		return ". " + quotePS(path)
 	default:
 		return ""
 	}
@@ -48,9 +37,6 @@ func sourceCommand(home, shell string) string {
 
 // 将路径或参数编码成 Shell 单引号字面量，内部单引号拆开拼接；绝不作为代码 eval。
 func quoteSH(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'" }
-
-// PowerShell 的单引号字符串用两个连续单引号表示字符本身。
-func quotePS(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
 
 // Fish 的单引号内部允许反斜杠转义，先处理反斜杠，再处理单引号。
 func quoteFish(s string) string {
@@ -76,8 +62,6 @@ func completion(cmd *cobra.Command, shell string) ([]byte, error) {
 		err = cmd.GenZshCompletion(&b)
 	case "fish":
 		err = cmd.GenFishCompletion(&b, true)
-	case "powershell":
-		err = cmd.GenPowerShellCompletionWithDesc(&b)
 	default:
 		return nil, fmt.Errorf("unsupported shell %q", shell)
 	}
@@ -86,12 +70,11 @@ func completion(cmd *cobra.Command, shell string) ([]byte, error) {
 
 // 按命令声明的能力生成适配器、原生别名函数与 Cobra 补全；只有切目录命令需要捕获 stdout。
 // 普通命令和外部别名直接透传终端流，保证交互程序可用。
-func shellFiles(home, shell string, windows bool, root *cobra.Command, business []*cobra.Command, aliases []ResolvedAlias) (map[string][]byte, error) {
+func shellFiles(home, shell string, root *cobra.Command, business []*cobra.Command, aliases []ResolvedAlias) (map[string][]byte, error) {
 	var adapter strings.Builder
-	ext := shellExt(shell)
-	bin := filepath.Join(home, "bin", executableName(windows))
+	bin := filepath.Join(home, "bin", "gbin")
 	shellDir := filepath.Join(home, "shell")
-	initPath := filepath.Join(shellDir, "init."+ext)
+	initPath := filepath.Join(shellDir, "init."+shell)
 
 	var cdCommands []string
 	for _, cmd := range business {
@@ -114,10 +97,8 @@ func shellFiles(home, shell string, windows bool, root *cobra.Command, business 
 			adapter.WriteString("if [ -n \"${_gbin_alias_functions[*]-}\" ]; then\n  for _gbin_fn in \"${_gbin_alias_functions[@]}\"; do unset -f \"$_gbin_fn\" 2>/dev/null || :; done\nfi\n")
 		}
 		adapter.WriteString("_gbin_cd_functions=(")
-		if !windows {
-			for _, name := range cdCommands {
-				fmt.Fprintf(&adapter, " %s", quoteSH(name+CommandSuffix))
-			}
+		for _, name := range cdCommands {
+			fmt.Fprintf(&adapter, " %s", quoteSH(name))
 		}
 		adapter.WriteString(" )\n")
 		adapter.WriteString("_gbin_alias_functions=(")
@@ -132,10 +113,8 @@ func shellFiles(home, shell string, windows bool, root *cobra.Command, business 
 			fmt.Fprintf(&adapter, "    %s)\n      shift\n      local _gbin_result _gbin_status\n      if _gbin_result=$(%s %s --shell-result \"$@\"); then\n        _gbin_status=0\n      else\n        _gbin_status=$?\n      fi\n      if [ \"$_gbin_status\" -eq %d ]; then\n        builtin cd -- \"$_gbin_result\"\n      else\n        if [ -n \"$_gbin_result\" ]; then printf '%%s\\n' \"$_gbin_result\"; fi\n        return \"$_gbin_status\"\n      fi\n      ;;\n", name, quoteSH(bin), quoteSH(name), executil.DirectoryExitCode)
 		}
 		fmt.Fprintf(&adapter, "    *) %s \"$@\" ;;\n  esac\n}\n", quoteSH(bin))
-		if !windows {
-			for _, name := range cdCommands {
-				fmt.Fprintf(&adapter, "%s%s() {\n  case \"${1-}\" in\n    __complete|__completeNoDesc) %s \"$@\" ;;\n    *) gbin %s \"$@\" ;;\n  esac\n}\n", name, CommandSuffix, quoteSH(filepath.Join(home, "bin", name+CommandSuffix)), quoteSH(name))
-			}
+		for _, name := range cdCommands {
+			fmt.Fprintf(&adapter, "%s() {\n  case \"${1-}\" in\n    __complete|__completeNoDesc) %s \"$@\" ;;\n    *) gbin %s \"$@\" ;;\n  esac\n}\n", name, quoteSH(filepath.Join(home, "bin", name)), quoteSH(name))
 		}
 		for _, a := range aliases {
 			if a.Internal {
@@ -152,10 +131,8 @@ func shellFiles(home, shell string, windows bool, root *cobra.Command, business 
 			fmt.Fprintf(&adapter, "    case %s\n      set -l result (%s %s --shell-result $argv[2..] | string collect)\n      set -l code $pipestatus[1]\n      if test $code -eq %d\n        builtin cd -- \"$result\"\n      else\n        if test -n \"$result\"; printf '%%s\\n' \"$result\"; end\n        return $code\n      end\n", quoteFish(name), quoteFish(bin), quoteFish(name), executil.DirectoryExitCode)
 		}
 		fmt.Fprintf(&adapter, "    case '*'\n      %s $argv\n  end\nend\n", quoteFish(bin))
-		if !windows {
-			for _, name := range cdCommands {
-				fmt.Fprintf(&adapter, "function %s%s\n  if contains -- \"$argv[1]\" __complete __completeNoDesc\n    %s $argv\n  else\n    gbin %s $argv\n  end\nend\n", name, CommandSuffix, quoteFish(filepath.Join(home, "bin", name+CommandSuffix)), quoteFish(name))
-			}
+		for _, name := range cdCommands {
+			fmt.Fprintf(&adapter, "function %s\n  if contains -- \"$argv[1]\" __complete __completeNoDesc\n    %s $argv\n  else\n    gbin %s $argv\n  end\nend\n", name, quoteFish(filepath.Join(home, "bin", name)), quoteFish(name))
 		}
 		for _, a := range aliases {
 			if a.Internal {
@@ -164,47 +141,12 @@ func shellFiles(home, shell string, windows bool, root *cobra.Command, business 
 				fmt.Fprintf(&adapter, "function %s\n  %s $argv\nend\n", a.Name, quoteArgs(a.Args, quoteFish))
 			}
 		}
-
-	case "powershell":
-		adapter.WriteString("if ($global:gbinCdFunctions) { foreach ($gbinFn in $global:gbinCdFunctions) { Remove-Item -LiteralPath (\"Function:\" + $gbinFn) -ErrorAction SilentlyContinue } }\n$global:gbinCdFunctions = @(")
-		if !windows {
-			for _, name := range cdCommands {
-				fmt.Fprintf(&adapter, "%s,", quotePS(name+CommandSuffix))
-			}
-		}
-		adapter.WriteString("$null) | Where-Object { $_ }\n")
-		adapter.WriteString("if ($global:gbinAliasFunctions) { foreach ($gbinFn in $global:gbinAliasFunctions) { Remove-Item -LiteralPath (\"Function:\" + $gbinFn) -ErrorAction SilentlyContinue } }\n$global:gbinAliasFunctions = @(")
-		for _, a := range aliases {
-			fmt.Fprintf(&adapter, "%s,", quotePS(a.Name))
-		}
-		adapter.WriteString("$null) | Where-Object { $_ }\n")
-
-		fmt.Fprintf(&adapter, "# Generated by gbin.\n$gbinBinDir = %s\nif (($env:PATH -split [IO.Path]::PathSeparator) -notcontains $gbinBinDir) { $env:PATH = $gbinBinDir + [IO.Path]::PathSeparator + $env:PATH }\nfunction global:gbin {\n  if ($args.Count -gt 0) {\n    switch ($args[0]) {\n", quotePS(filepath.Join(home, "bin")))
-		fmt.Fprintf(&adapter, "      'alias' {\n        if ($args.Count -ge 2 -and $args[1] -in @('set', 'rm')) {\n          & %s @args\n          if ($LASTEXITCODE -eq 0) { . %s }\n        } else { & %s @args }\n        return\n      }\n", quotePS(bin), quotePS(initPath), quotePS(bin))
-		for _, name := range cdCommands {
-			fmt.Fprintf(&adapter, "      %s {\n        $rest = @($args | Select-Object -Skip 1)\n        $result = @(& %s %s --shell-result @rest)\n        $code = $LASTEXITCODE\n        if ($code -eq %d) {\n          Set-Location -LiteralPath ([string]::Join(\"`n\", $result)) -ErrorAction Stop\n          $global:LASTEXITCODE = 0\n        } else {\n          $result | Write-Output\n          $global:LASTEXITCODE = $code\n        }\n        return\n      }\n", quotePS(name), quotePS(bin), quotePS(name), executil.DirectoryExitCode)
-		}
-		fmt.Fprintf(&adapter, "    }\n  }\n  & %s @args\n}\n", quotePS(bin))
-		if !windows {
-			for _, name := range cdCommands {
-				fmt.Fprintf(&adapter, "function global:%s%s {\n  if ($args.Count -gt 0 -and $args[0] -in @(\"__complete\", \"__completeNoDesc\")) { & %s @args } else { gbin %s @args }\n}\n", name, CommandSuffix, quotePS(filepath.Join(home, "bin", name+CommandSuffix)), quotePS(name))
-			}
-		}
-		for _, a := range aliases {
-			if a.Internal {
-				fmt.Fprintf(&adapter, "function global:%s { gbin %s @args }\n", a.Name, quoteArgs(a.Args, quotePS))
-			} else {
-				fmt.Fprintf(&adapter, "function global:%s { & %s @args }\n", a.Name, quoteArgs(a.Args, quotePS))
-			}
-		}
 	}
 
 	if shell == "fish" {
 		adapter.WriteString("set -g _gbin_cd_functions")
-		if !windows {
-			for _, name := range cdCommands {
-				fmt.Fprintf(&adapter, " %s", quoteFish(name+CommandSuffix))
-			}
+		for _, name := range cdCommands {
+			fmt.Fprintf(&adapter, " %s", quoteFish(name))
 		}
 		adapter.WriteString("\nset -g _gbin_alias_functions")
 		for _, a := range aliases {
@@ -214,52 +156,34 @@ func shellFiles(home, shell string, windows bool, root *cobra.Command, business 
 	}
 
 	files := map[string][]byte{}
-	commands := []*cobra.Command{root}
-	if !windows {
-		commands = append(commands, business...)
-	}
+	commands := append([]*cobra.Command{root}, business...)
 	for _, cmd := range commands {
-		originalUse := cmd.Use
-		copy := cmd
-		if cmd != root {
-			parts := strings.SplitN(cmd.Use, " ", 2)
-			copy.Use = parts[0] + CommandSuffix
-			if len(parts) == 2 {
-				copy.Use += " " + parts[1]
-			}
-		}
-		data, err := completion(copy, shell)
-		completionName := copy.Name()
-		cmd.Use = originalUse
+		data, err := completion(cmd, shell)
 		if err != nil {
 			return nil, err
 		}
-		filename := "completion-" + completionName + "." + ext
+		filename := "completion-" + cmd.Name() + "." + shell
 		files[filepath.Join("shell", filename)] = data
 		switch shell {
 		case "bash", "zsh":
 			fmt.Fprintf(&adapter, ". %s\n", quoteSH(filepath.Join(shellDir, filename)))
 		case "fish":
 			fmt.Fprintf(&adapter, "source %s\n", quoteFish(filepath.Join(shellDir, filename)))
-		case "powershell":
-			fmt.Fprintf(&adapter, ". %s\n", quotePS(filepath.Join(shellDir, filename)))
 		}
 	}
-	files[filepath.Join("shell", "init."+ext)] = []byte(adapter.String())
+	files[filepath.Join("shell", "init."+shell)] = []byte(adapter.String())
 	return files, nil
 }
 
 // 启动文件只插入带固定边界的 source 区块，真实函数和补全写入独立 shell 目录。
 func profileBlock(home, shell string) string {
-	path := filepath.Join(home, "shell", "init."+shellExt(shell))
+	path := filepath.Join(home, "shell", "init."+shell)
 	var load string
 	switch shell {
 	case "bash", "zsh":
 		load = "[ ! -f " + quoteSH(path) + " ] || . " + quoteSH(path)
 	case "fish":
 		load = "if test -f " + quoteFish(path) + "; source " + quoteFish(path) + "; end"
-	case "powershell":
-		load = "if (Test-Path -LiteralPath " + quotePS(path) + ") { . " + quotePS(path) + " }"
 	}
 	return "# >>> gbin >>>\n" + load + "\n# <<< gbin <<<\n"
 }

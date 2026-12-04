@@ -26,8 +26,8 @@ func Install(home string, root *cobra.Command, business []*cobra.Command) *cobra
 			return installer.Install(opts, root, business, aliases, cmd.OutOrStdout())
 		},
 	}
-	setup.Flags().StringVar(&opts.Shell, "shell", "auto", "Shell 类型：auto（自动识别）、bash、zsh、fish、powershell 或 none（不集成）")
-	setup.Flags().StringVar(&opts.Profile, "profile", "", "指定 Shell 启动文件（PowerShell 请使用 $PROFILE 路径）")
+	setup.Flags().StringVar(&opts.Shell, "shell", "auto", "Shell 类型：auto（自动识别）、bash、zsh、fish 或 none（不集成）")
+	setup.Flags().StringVar(&opts.Profile, "profile", "", "指定 Shell 启动文件")
 	setup.Flags().BoolVar(&opts.DryRun, "dry-run", false, "仅预览安装计划，不修改文件")
 
 	return setup

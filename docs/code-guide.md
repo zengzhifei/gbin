@@ -30,8 +30,7 @@ gbin/
 ├── configs/
 │   └── example.yml             # 用户配置示例（scd / runcmd）
 ├── docs/
-│   ├── code-guide.md           # 架构与代码导读
-│   └── dependencies.md         # 依赖说明与体积实测
+│   └── code-guide.md           # 架构与代码导读
 ├── internal/
 │   ├── cli/
 │   │   ├── alias.go            # gbin alias list / set / rm 运行时命令
@@ -39,7 +38,7 @@ gbin/
 │   │   ├── config.go           # gbin config path / show / example
 │   │   ├── config_test.go      # config show / example 测试
 │   │   ├── install.go          # gbin install 入口
-│   │   ├── root.go             # 命令树组装与 Unix -go 快捷入口分发
+│   │   ├── root.go             # 命令树组装与同名快捷入口分发
 │   │   ├── root_test.go        # 验证自注册命令与 commands/*.go 一致及 help 输出
 │   │   └── uninstall.go        # gbin uninstall 入口
 │   ├── installer/
@@ -47,7 +46,7 @@ gbin/
 │   │   ├── aliases_test.go     # 别名展开与多 Shell 原生函数生成测试
 │   │   ├── installer.go        # 清单校验、增量写入、冲突保护与卸载
 │   │   ├── installer_test.go   # 安装、幂等、冲突保护与卸载测试
-│   │   └── shell.go            # 生成 bash/zsh/fish/ps1 适配器、原生别名函数与补全
+│   │   └── shell.go            # 生成 bash/zsh/fish 适配器、原生别名函数与补全
 │   ├── config/
 │   │   ├── config.go           # 通用 yaml.v3 按节解码（LoadRaw / LoadSection / FormatYAML）
 │   │   └── config_test.go      # YAML 按节解析、键名大小写/点号保留与格式化测试
@@ -59,15 +58,13 @@ gbin/
 │   │   ├── file.go             # 同目录临时文件 + Sync + 原子替换
 │   │   ├── lock.go             # gofrs/flock 跨进程文件锁
 │   │   ├── lock_test.go        # 子进程锁互斥测试
-│   │   ├── platform_unix.go    # Unix 原子替换与 EXDEV 跨卷判定
-│   │   └── platform_windows.go # Windows 运行中 exe 替换/删除与跨卷判定
+│   │   └── platform_unix.go    # Unix 原子替换与 EXDEV 跨卷判定
 │   └── registry/
 │       └── registry.go         # 命令自注册表（Spec / Register / All / ConfigDocs）
 ├── scripts/
-│   ├── install.ps1             # Windows 在线安装引导脚本
 │   └── install.sh              # Unix 在线安装引导脚本
 ├── tests/
-│   └── e2e_test.go             # 真实 bash/zsh/fish/pwsh 端到端集成测试
+│   └── e2e_test.go             # 真实 bash/zsh/fish 端到端集成测试
 ├── Makefile
 ├── go.mod
 ├── go.sum
