@@ -28,7 +28,7 @@ jobs:
           mkdir -p dist
           for os in darwin linux; do
             for arch in amd64 arm64; do
-              name="gbin_${VERSION}_${os}_${arch}"
+              name="gbin-${VERSION}-${os}-${arch}"
               mkdir -p "dist/$name"
               GOOS="$os" GOARCH="$arch" CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.version=$VERSION" -o "dist/$name/gbin" .
               cp README.md "dist/$name/"

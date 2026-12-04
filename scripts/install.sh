@@ -26,7 +26,7 @@ archive=
 expected=
 while read -r checksum filename; do
   case "$filename" in
-    gbin_*_"${os}_${arch}".tar.gz)
+    gbin-*-"${os}-${arch}".tar.gz)
       if [ -n "$archive" ]; then echo 'Ambiguous release manifest.' >&2; exit 1; fi
       archive=$filename; expected=$checksum ;;
   esac
