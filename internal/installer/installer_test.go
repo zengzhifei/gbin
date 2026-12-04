@@ -184,15 +184,23 @@ func TestReinstallRemovesRetiredEntries(t *testing.T) {
 func TestInstallCompletionOutput(t *testing.T) {
 	home := filepath.Join("/tmp", "gbin-home")
 	spaceHome := filepath.Join("/tmp", "my gbin")
+	wantZsh := "source " + filepath.Join(home, "shell", "init.zsh")
+	wantBash := "source " + filepath.Join(home, "shell", "init.bash")
+	wantFish := "source " + filepath.Join(home, "shell", "init.fish")
+	if runtime.GOOS == "windows" {
+		wantZsh = "source " + quoteSH(filepath.Join(home, "shell", "init.zsh"))
+		wantBash = "source " + quoteSH(filepath.Join(home, "shell", "init.bash"))
+		wantFish = "source " + quoteFish(filepath.Join(home, "shell", "init.fish"))
+	}
 	cases := []struct {
 		name  string
 		home  string
 		shell string
 		want  string
 	}{
-		{"zsh", home, "zsh", "source " + filepath.Join(home, "shell", "init.zsh")},
-		{"bash", home, "bash", "source " + filepath.Join(home, "shell", "init.bash")},
-		{"fish", home, "fish", "source " + filepath.Join(home, "shell", "init.fish")},
+		{"zsh", home, "zsh", wantZsh},
+		{"bash", home, "bash", wantBash},
+		{"fish", home, "fish", wantFish},
 		{"powershell", home, "powershell", ". " + quotePS(filepath.Join(home, "shell", "init.ps1"))},
 		{"none", home, "none", ""},
 		{"zsh with space", spaceHome, "zsh", "source " + quoteSH(filepath.Join(spaceHome, "shell", "init.zsh"))},
@@ -222,7 +230,7 @@ func TestInstallCompletionOutput(t *testing.T) {
 		t.Fatal(err)
 	}
 	zshOut := zshBuf.String()
-	wantCmd := "source " + filepath.Join(installHome, "shell", "init.zsh")
+	wantCmd := sourceCommand(installHome, "zsh")
 	if !strings.Contains(zshOut, "安装完成") || !strings.Contains(zshOut, "新开终端") || !strings.Contains(zshOut, wantCmd) {
 		t.Fatalf("unexpected zsh install output: %q", zshOut)
 	}
@@ -231,12 +239,15 @@ func TestInstallCompletionOutput(t *testing.T) {
 	}
 
 	var noneBuf bytes.Buffer
-	noneHome := filepath.Join(base, ".gbin-none")
+	noneHome := filepath.Join(base, "newuser", ".gbin")
 	if err := Install(Options{Home: noneHome, Shell: "none"}, root, business, nil, &noneBuf); err != nil {
 		t.Fatal(err)
 	}
 	noneOut := noneBuf.String()
 	if !strings.Contains(noneOut, "未启用 Shell 集成") || strings.Contains(noneOut, "source ") {
 		t.Fatalf("unexpected shell=none install output: %q", noneOut)
+	}
+	if _, err := os.Stat(filepath.Join(base, "newuser", ".gbin_config.yml")); err != nil {
+		t.Fatalf("expected user config file in new parent dir: %v", err)
 	}
 }

@@ -290,6 +290,9 @@ func Install(opts Options, root *cobra.Command, business []*cobra.Command, alias
 	if opts.DryRun {
 		return nil
 	}
+	if err := os.MkdirAll(filepath.Dir(configPath), 0700); err != nil {
+		return err
+	}
 	f, err := os.OpenFile(configPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err == nil {
 		_, err = f.WriteString("# 用户配置：顶层键为命令名，按需读取。运行 \"gbin config example\" 查看格式与说明。\n{}\n")
