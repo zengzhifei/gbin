@@ -47,7 +47,7 @@ gbin uninstall             # 删除受管二进制、软链、补全和启动文
 
 ## 使用方法
 
-支持 `gbin <命令>`（如 `gbin scd`）和直接调用 `<命令>`（如 `scd`、`saferm`、`runcmd`）两种方式，并自动安装命令行 Tab 补全。
+支持 `gbin <命令>`（如 `gbin scd`）和直接调用 `<命令>`（如 `scd`、`saferm`、`runcmd`、`sdu`）两种方式，并自动安装命令行 Tab 补全。
 
 ### saferm
 
@@ -78,6 +78,16 @@ gbin scd --delete 1                 # 删除指定历史记录
 gbin runcmd list                    # 查看已配置的任务列表
 gbin runcmd --dry-run logs host 100 # 预览替换参数后的命令计划（不实际执行）
 gbin runcmd logs host 100 app       # 按顺序替换占位符 {} 并执行（支持原生管道与交互）
+```
+
+### sdu
+
+```sh
+gbin sdu                            # 按实际磁盘占用倒序分析当前目录
+gbin sdu /var/log -d 2              # 指定目标路径并展开 2 层深度
+gbin sdu -n 10 -m 10M               # 仅显示前 10 个且大于等于 10MiB 的条目
+gbin sdu -D                         # 仅展示目录，不单独列出文件
+gbin sdu -e .git -e node_modules    # 排除指定目录或匹配模式
 ```
 
 ### 别名管理（`gbin alias`）
