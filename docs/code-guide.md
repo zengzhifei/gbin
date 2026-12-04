@@ -8,7 +8,7 @@
 |---|---|
 | `internal/cli` | 命令树组装与框架管理子命令（`root`、`alias`、`config`、`install`、`uninstall`、`update`） |
 | `internal/installer` | 安装清单、三套 Shell 适配器生成、别名存储与循环校验 |
-| `internal/config` | 通用按节 `yaml.v3` 用户配置读取（`LoadSection` / `LoadRaw`）、路径定位与 YAML 格式化 |
+| `internal/config` | 通用按节 `yaml.v3` 用户配置读写（`LoadRaw` / `LoadSection` / `SaveSection` / `FormatYAML`）与路径定位 |
 | `internal/executil` | 进程退出码运行时、父 Shell 切目录协议、外部命令与原生 TTY 管道执行 |
 | `internal/fsutil` | 原子临时写入、`flock` 系统锁与跨卷移动判定 |
 | `internal/registry` | 用户级业务命令自注册表与配置说明收集（`Register` / `All` / `ConfigDocs`） |
@@ -33,8 +33,8 @@ gbin/
 │   ├── cli/
 │   │   ├── alias.go            # gbin alias list / set / rm 运行时命令
 │   │   ├── alias_test.go       # gbin alias 生命周期与自动刷新测试
-│   │   ├── config.go           # gbin config path / show / example
-│   │   ├── config_test.go      # config show / example 测试
+│   │   ├── config.go           # gbin config edit [命令名] 分节编辑校验与 path / show / example
+│   │   ├── config_test.go      # config edit 分节编辑校验与 show / example 测试
 │   │   ├── install.go          # gbin install 入口
 │   │   ├── root.go             # 命令树组装与同名快捷入口分发
 │   │   ├── root_test.go        # 验证自注册命令与 commands/*.go 一致及 help 输出
@@ -49,8 +49,8 @@ gbin/
 │   │   ├── update.go           # Release 版本检查、SHA-256 校验与解压自更新
 │   │   └── update_test.go      # 基于 httptest 的离线自更新单测
 │   ├── config/
-│   │   ├── config.go           # 通用 yaml.v3 按节解码（LoadRaw / LoadSection / FormatYAML）
-│   │   └── config_test.go      # YAML 按节解析、键名大小写/点号保留与格式化测试
+│   │   ├── config.go           # 通用 yaml.v3 按节解码与写回（LoadRaw / LoadSection / SaveSection / FormatYAML）
+│   │   └── config_test.go      # YAML 按节读写、键名大小写/点号保留与格式化测试
 │   ├── executil/
 │   │   ├── command.go          # 直接启动子进程并透传标准流
 │   │   ├── pipeline.go         # 原生 OS 管道连接（真实 *os.File 直传保留 TTY）

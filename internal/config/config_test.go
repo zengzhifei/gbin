@@ -122,3 +122,58 @@ func TestLoadRejectsInvalidYAMLAndSectionTypes(t *testing.T) {
 		})
 	}
 }
+
+func TestSaveSectionToCreatesMergesAndDeletes(t *testing.T) {
+	path := filepath.Join(t.TempDir(), ".gbin_config.yml")
+
+	// 新建配置文件
+	if err := SaveSectionTo(path, "scd", struct {
+		HistoryFile string `yaml:"history_file"`
+	}{HistoryFile: "/tmp/scd.json"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 新增第二个配置节时完整保留已有节，并支持 map[string]yaml.Node 保留大小写与点号
+	flowSeq := yaml.Node{
+		Kind:  yaml.SequenceNode,
+		Tag:   "!!seq",
+		Style: yaml.FlowStyle,
+		Content: []*yaml.Node{
+			{Kind: yaml.ScalarNode, Tag: "!!str", Value: "echo"},
+			{Kind: yaml.ScalarNode, Tag: "!!str", Value: "{}"},
+		},
+	}
+	if err := SaveSectionTo(path, "runcmd", map[string]yaml.Node{"My.Task": flowSeq}); err != nil {
+		t.Fatal(err)
+	}
+
+	raw, err := LoadRaw(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(raw) != 2 {
+		t.Fatalf("expected 2 sections, got %d", len(raw))
+	}
+	var tasks map[string]yaml.Node
+	if err := LoadSectionFrom(path, "runcmd", &tasks); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := tasks["My.Task"]; !ok {
+		t.Fatalf("expected My.Task preserved, got %#v", tasks)
+	}
+
+	// 传入 nil 删除指定节，其余节不受影响
+	if err := SaveSectionTo(path, "scd", nil); err != nil {
+		t.Fatal(err)
+	}
+	raw, err = LoadRaw(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := raw["scd"]; ok {
+		t.Fatalf("expected scd section deleted, got %#v", raw)
+	}
+	if _, ok := raw["runcmd"]; !ok {
+		t.Fatalf("expected runcmd section preserved, got %#v", raw)
+	}
+}

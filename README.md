@@ -95,6 +95,8 @@ gbin alias rm gt                    # 删除别名
 ### 配置管理（`gbin config`）
 
 ```sh
+gbin config edit                    # 用 $EDITOR 编辑 ~/.gbin_config.yml 并自动校验 YAML
+gbin config edit runcmd             # 仅编辑 runcmd 配置节，退出后自动校验并合并写回
 gbin config path                    # 查看配置文件路径（~/.gbin_config.yml）
 gbin config show                    # 查看当前完整配置
 gbin config show runcmd             # 查看指定命令的当前配置

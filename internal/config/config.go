@@ -11,6 +11,8 @@ import (
 	"sort"
 
 	"go.yaml.in/yaml/v3"
+
+	"github.com/zengzhifei/gbin/internal/fsutil"
 )
 
 // Home 返回安装与运行状态根目录（~/.gbin）。
@@ -140,6 +142,79 @@ func FormatYAML(sections map[string]yaml.Node) ([]byte, error) {
 		return nil, err
 	}
 	return b.Bytes(), nil
+}
+
+// SaveSection 将指定顶层配置节合并写回默认用户配置文件（~/.gbin_config.yml），保留其余节不变；
+// value 为 nil 时删除该节。
+func SaveSection(section string, value any) error {
+	path, err := Path()
+	if err != nil {
+		return err
+	}
+	return SaveSectionTo(path, section, value)
+}
+
+// SaveSectionTo 将指定顶层配置节合并并原子写入指定配置文件，保留其余节不变；
+// value 为 nil 时删除该节。
+func SaveSectionTo(path, section string, value any) error {
+	sections, err := LoadRaw(path)
+	if err != nil {
+		return err
+	}
+	if value == nil {
+		delete(sections, section)
+	} else {
+		node, err := toYAMLNode(value)
+		if err != nil {
+			return err
+		}
+		sections[section] = node
+	}
+	data, err := FormatYAML(sections)
+	if err != nil {
+		return err
+	}
+	return fsutil.Write(path, data, 0o600)
+}
+
+func toYAMLNode(value any) (yaml.Node, error) {
+	switch v := value.(type) {
+	case yaml.Node:
+		return v, nil
+	case *yaml.Node:
+		if v == nil {
+			return yaml.Node{Kind: yaml.ScalarNode, Tag: "!!null"}, nil
+		}
+		return *v, nil
+	case map[string]yaml.Node:
+		keys := make([]string, 0, len(v))
+		for k := range v {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		mapping := yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+		for _, k := range keys {
+			val := v[k]
+			mapping.Content = append(mapping.Content,
+				&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: k},
+				&val,
+			)
+		}
+		return mapping, nil
+	}
+
+	raw, err := yaml.Marshal(value)
+	if err != nil {
+		return yaml.Node{}, err
+	}
+	var doc yaml.Node
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		return yaml.Node{}, err
+	}
+	if len(doc.Content) == 0 {
+		return yaml.Node{Kind: yaml.ScalarNode, Tag: "!!null"}, nil
+	}
+	return *doc.Content[0], nil
 }
 
 func nodeKindName(k yaml.Kind) string {
