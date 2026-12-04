@@ -4,7 +4,6 @@ AUTO_VERSION := $(shell tag=$$(git describe --tags --abbrev=0 2>/dev/null); if [
 # 提取位置参数（如 make push 'msg' 或 make release v1.2.3）
 ARG := $(filter-out build test check clean push release last help,$(MAKECMDGOALS))
 VERSION = $(or $(ARG),$(AUTO_VERSION))
-MSG =
 
 # 兜底规则，避免位置参数报 "No rule to make target"
 %::

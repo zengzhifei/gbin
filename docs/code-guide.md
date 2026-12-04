@@ -7,10 +7,10 @@
 | 目录 | 职责 |
 |---|---|
 | `internal/cli` | 命令树组装与框架管理子命令（`root`、`alias`、`config`、`install`、`uninstall`） |
-| `internal/installer` | 安装清单、四套 Shell 适配器生成、别名存储与循环校验 |
+| `internal/installer` | 安装清单、三套 Shell 适配器生成、别名存储与循环校验 |
 | `internal/config` | 通用按节 `yaml.v3` 用户配置读取（`LoadSection` / `LoadRaw`）、路径定位与 YAML 格式化 |
 | `internal/executil` | 进程退出码运行时、父 Shell 切目录协议、外部命令与原生 TTY 管道执行 |
-| `internal/fsutil` | 原子临时写入、跨平台 `flock` 系统锁与跨卷/平台文件操作差异 |
+| `internal/fsutil` | 原子临时写入、`flock` 系统锁与跨卷移动判定 |
 | `internal/registry` | 用户级业务命令自注册表与配置说明收集（`Register` / `All` / `ConfigDocs`） |
 
 ## 目录结构
@@ -18,7 +18,7 @@
 ```text
 gbin/
 ├── .github/workflows/
-│   ├── ci.yml                  # 多平台测试、vet、fmt、race 与六目标交叉编译
+│   ├── ci.yml                  # 多平台测试、vet、fmt、race 与四目标交叉编译
 │   └── release.yml             # v* 标签构建 Release 产物与 SHA-256 校验和
 ├── commands/
 │   ├── runcmd.go               # 任务模板插值、list 子命令与原生管道调用
@@ -27,8 +27,6 @@ gbin/
 │   ├── saferm_test.go          # saferm 黑盒单元测试
 │   ├── scd.go                  # 智能目录跳转、多段与边界匹配、历史管理与 Tab 补全
 │   └── scd_test.go             # scd 黑盒单元测试
-├── configs/
-│   └── example.yml             # 用户配置示例（scd / runcmd）
 ├── docs/
 │   └── code-guide.md           # 架构与代码导读
 ├── internal/
@@ -55,10 +53,9 @@ gbin/
 │   │   ├── pipeline.go         # 原生 OS 管道连接（真实 *os.File 直传保留 TTY）
 │   │   └── runtime.go          # 退出码边界与 250 协议切目录
 │   ├── fsutil/
-│   │   ├── file.go             # 同目录临时文件 + Sync + 原子替换
+│   │   ├── file.go             # 同目录临时文件 + Sync + 原子替换与 EXDEV 跨卷判定
 │   │   ├── lock.go             # gofrs/flock 跨进程文件锁
-│   │   ├── lock_test.go        # 子进程锁互斥测试
-│   │   └── platform_unix.go    # Unix 原子替换与 EXDEV 跨卷判定
+│   │   └── lock_test.go        # 子进程锁互斥测试
 │   └── registry/
 │       └── registry.go         # 命令自注册表（Spec / Register / All / ConfigDocs）
 ├── scripts/

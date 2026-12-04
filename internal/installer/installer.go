@@ -413,7 +413,7 @@ func Uninstall(home string, dryRun bool, out io.Writer) error {
 		}
 	}
 	for name := range m.Files {
-		if err := fsutil.Remove(filepath.Join(home, name)); err != nil && !os.IsNotExist(err) {
+		if err := os.Remove(filepath.Join(home, name)); err != nil && !os.IsNotExist(err) {
 			return err
 		}
 	}

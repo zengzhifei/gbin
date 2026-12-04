@@ -33,8 +33,6 @@ jobs:
               GOOS="$os" GOARCH="$arch" CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.version=$VERSION" -o "dist/$name/gbin" .
               cp README.md "dist/$name/"
               cp -R docs "dist/$name/"
-              mkdir -p "dist/$name/configs"
-              cp configs/example.yml "dist/$name/configs/"
               tar -czf "dist/$name.tar.gz" -C dist "$name"
               rm -rf "dist/$name"
             done

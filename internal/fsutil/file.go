@@ -1,14 +1,16 @@
-// Package fsutil 提供手写的通用文件操作，封装临时文件发布及平台差异。
+// Package fsutil 提供通用文件原子写入、跨进程锁与跨卷判定。
 package fsutil
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"syscall"
 )
 
 // 先在目标目录创建临时文件，写入并同步落盘后再替换目标，避免中途失败留下截断文件。
-// 临时文件必须与目标处于同一文件系统，才能使用原子重命名；平台差异由 replace 隔离。
+// 临时文件必须与目标处于同一文件系统，才能使用原子重命名。
 func Write(path string, data []byte, mode os.FileMode) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err
@@ -35,8 +37,13 @@ func Write(path string, data []byte, mode os.FileMode) error {
 	if closeErr != nil {
 		return closeErr
 	}
-	if err := replace(tmp, path); err != nil {
+	if err := os.Rename(tmp, path); err != nil {
 		return fmt.Errorf("replace %s: %w", path, err)
 	}
 	return nil
+}
+
+// IsCrossDevice 判断错误是否由跨文件系统移动触发（EXDEV）。
+func IsCrossDevice(err error) bool {
+	return errors.Is(err, syscall.EXDEV)
 }
