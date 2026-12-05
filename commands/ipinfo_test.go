@@ -450,6 +450,140 @@ func TestIpinfoGeoLookup(t *testing.T) {
 	}
 }
 
+func TestIpinfoDualPublicIP(t *testing.T) {
+	directServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("198.51.100.10"))
+	}))
+	defer directServer.Close()
+
+	proxyServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("203.0.113.20"))
+	}))
+	defer proxyServer.Close()
+
+	sameProxyServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("198.51.100.10"))
+	}))
+	defer sameProxyServer.Close()
+
+	failServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer failServer.Close()
+
+	geoServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/198.51.100.10"):
+			_, _ = w.Write([]byte(`{"status":"success","country":"中国","regionName":"浙江","city":"杭州","isp":"中国电信","as":"AS4134 Chinanet","timezone":"Asia/Shanghai"}`))
+		case strings.HasSuffix(r.URL.Path, "/203.0.113.20"):
+			_, _ = w.Write([]byte(`{"status":"success","country":"日本","regionName":"东京都","city":"东京","isp":"Example Cloud","as":"AS64512 Example","timezone":"Asia/Tokyo"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer geoServer.Close()
+
+	t.Setenv("GBIN_IPINFO_ENDPOINTS", "")
+	t.Setenv("GBIN_IPINFO_DIRECT_ENDPOINTS", directServer.URL)
+	t.Setenv("GBIN_IPINFO_PROXY_ENDPOINTS", proxyServer.URL)
+	t.Setenv("GBIN_IPINFO_GEO_ENDPOINTS", geoServer.URL+"/{ip}")
+
+	// 1. 直连与代理出口不同时同时展示两个结果 (-p)
+	textOut, err := runIpinfoCmd(t, "-p")
+	if err != nil {
+		t.Fatalf("dual ipinfo -p failed: %v\nout=%s", err, textOut)
+	}
+	for _, want := range []string{"公网出口 IP (直连): 198.51.100.10", "公网出口 IP (代理/境外): 203.0.113.20"} {
+		if !strings.Contains(textOut, want) {
+			t.Fatalf("missing %q in dual text output:\n%s", want, textOut)
+		}
+	}
+
+	jsonOut, err := runIpinfoCmd(t, "-p", "--json")
+	if err != nil {
+		t.Fatalf("dual ipinfo -p --json failed: %v", err)
+	}
+	var dualReport struct {
+		PublicIP  string `json:"public_ip"`
+		PublicIPs []struct {
+			Label string `json:"label"`
+			IP    string `json:"ip"`
+			Geo   *struct {
+				Country string `json:"country"`
+				ISP     string `json:"isp"`
+			} `json:"geo"`
+		} `json:"public_ips"`
+	}
+	if err := json.Unmarshal([]byte(jsonOut), &dualReport); err != nil {
+		t.Fatal(err)
+	}
+	if dualReport.PublicIP != "198.51.100.10" || len(dualReport.PublicIPs) != 2 ||
+		dualReport.PublicIPs[0].Label != "direct" || dualReport.PublicIPs[0].IP != "198.51.100.10" ||
+		dualReport.PublicIPs[1].Label != "proxy" || dualReport.PublicIPs[1].IP != "203.0.113.20" {
+		t.Fatalf("unexpected dual JSON report: %+v", dualReport)
+	}
+
+	// 2. -g 同时附带直连与代理的归属地信息
+	geoOut, err := runIpinfoCmd(t, "-g")
+	if err != nil {
+		t.Fatalf("dual ipinfo -g failed: %v\nout=%s", err, geoOut)
+	}
+	for _, want := range []string{"中国 浙江 杭州", "中国电信", "日本 东京都 东京", "Example Cloud"} {
+		if !strings.Contains(geoOut, want) {
+			t.Fatalf("missing %q in dual geo output:\n%s", want, geoOut)
+		}
+	}
+
+	geoJSON, err := runIpinfoCmd(t, "-g", "--json")
+	if err != nil {
+		t.Fatalf("dual ipinfo -g --json failed: %v", err)
+	}
+	if err := json.Unmarshal([]byte(geoJSON), &dualReport); err != nil {
+		t.Fatal(err)
+	}
+	if len(dualReport.PublicIPs) != 2 || dualReport.PublicIPs[0].Geo == nil || dualReport.PublicIPs[1].Geo == nil ||
+		dualReport.PublicIPs[0].Geo.Country != "中国" || dualReport.PublicIPs[1].Geo.Country != "日本" {
+		t.Fatalf("unexpected dual geo JSON report: %+v", dualReport)
+	}
+
+	// 3. 直连与代理 IP 相同时自动去重为单一结果
+	t.Setenv("GBIN_IPINFO_PROXY_ENDPOINTS", sameProxyServer.URL)
+	dedupOut, err := runIpinfoCmd(t, "-p")
+	if err != nil {
+		t.Fatalf("dedup ipinfo -p failed: %v", err)
+	}
+	if !strings.Contains(dedupOut, "公网出口 IP: 198.51.100.10") || strings.Contains(dedupOut, "(直连)") {
+		t.Fatalf("expected deduplicated single public IP output:\n%s", dedupOut)
+	}
+	dedupJSON, err := runIpinfoCmd(t, "-p", "--json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dualReport.PublicIPs = nil
+	if err := json.Unmarshal([]byte(dedupJSON), &dualReport); err != nil {
+		t.Fatal(err)
+	}
+	if dualReport.PublicIP != "198.51.100.10" || len(dualReport.PublicIPs) != 0 {
+		t.Fatalf("expected empty public_ips after dedup: %+v", dualReport)
+	}
+
+	// 4. 一侧失败而另一侧成功时返回单条结果
+	t.Setenv("GBIN_IPINFO_PROXY_ENDPOINTS", failServer.URL)
+	partialOut, err := runIpinfoCmd(t, "-p")
+	if err != nil {
+		t.Fatalf("partial failure ipinfo -p failed: %v", err)
+	}
+	if !strings.Contains(partialOut, "公网出口 IP: 198.51.100.10") {
+		t.Fatalf("expected fallback single IP on partial failure:\n%s", partialOut)
+	}
+
+	// 5. 两侧均失败时返回错误
+	t.Setenv("GBIN_IPINFO_DIRECT_ENDPOINTS", failServer.URL)
+	if _, err := runIpinfoCmd(t, "-p"); err == nil {
+		t.Fatal("expected error when both direct and proxy groups fail")
+	}
+}
+
 func TestIpinfoValidationErrors(t *testing.T) {
 	cases := []struct {
 		name string

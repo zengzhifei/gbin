@@ -232,3 +232,29 @@ func TestInstallCompletionOutput(t *testing.T) {
 		t.Fatalf("expected user config file in new parent dir: %v", err)
 	}
 }
+
+func TestShellInitRefreshesCommandHash(t *testing.T) {
+	home := filepath.Join(t.TempDir(), ".gbin")
+	root, business := testCommands()
+
+	cases := []struct {
+		shell string
+		want  string
+	}{
+		{shell: "zsh", want: "rehash 2>/dev/null || :"},
+		{shell: "bash", want: "hash -r 2>/dev/null || :"},
+	}
+	for _, tc := range cases {
+		files, err := shellFiles(home, tc.shell, root, business, nil)
+		if err != nil {
+			t.Fatalf("shellFiles(%q) failed: %v", tc.shell, err)
+		}
+		initData, ok := files[filepath.Join("shell", "init."+tc.shell)]
+		if !ok {
+			t.Fatalf("missing init.%s in generated files", tc.shell)
+		}
+		if !strings.Contains(string(initData), tc.want) {
+			t.Fatalf("init.%s missing %q:\n%s", tc.shell, tc.want, string(initData))
+		}
+	}
+}

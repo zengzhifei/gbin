@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"text/tabwriter"
 	"time"
 
@@ -68,10 +69,17 @@ type ipinfoGeo struct {
 	Timezone string `json:"timezone,omitempty"`
 }
 
+type ipinfoPublicEntry struct {
+	Label string     `json:"label"`
+	IP    string     `json:"ip"`
+	Geo   *ipinfoGeo `json:"geo,omitempty"`
+}
+
 type ipinfoLocalReport struct {
-	Interfaces []ipinfoInterface `json:"interfaces"`
-	PublicIP   string            `json:"public_ip,omitempty"`
-	PublicGeo  *ipinfoGeo        `json:"public_geo,omitempty"`
+	Interfaces []ipinfoInterface   `json:"interfaces"`
+	PublicIP   string              `json:"public_ip,omitempty"`
+	PublicGeo  *ipinfoGeo          `json:"public_geo,omitempty"`
+	PublicIPs  []ipinfoPublicEntry `json:"public_ips,omitempty"`
 }
 
 type ipinfoTarget struct {
@@ -102,7 +110,7 @@ func NewIpinfo() *cobra.Command {
 	c := &cobra.Command{
 		Use:   "ipinfo [IP或CIDR...]",
 		Short: "查看本机网卡 IP、公网出口 IP、归属地与 CIDR 子网信息",
-		Long: "无参数时查看本机活跃网卡地址（默认不发起外网请求；可用 -p 查询公网出口 IP，-g 同时查询公网归属地/运营商/ASN）。\n" +
+		Long: "无参数时查看本机活跃网卡地址（默认不发起外网请求；可用 -p 同时探测直连与代理公网出口 IP，-g 同时查询公网归属地/运营商/ASN）。\n" +
 			"传入 IP 或 CIDR 时默认离线解析地址类型或网段范围，传入公网 IP 并加 -g 可查询其归属地、运营商与 ASN。",
 		Example: "  gbin ipinfo\n" +
 			"  gbin ipinfo -a -6\n" +
@@ -120,7 +128,7 @@ func NewIpinfo() *cobra.Command {
 	c.Flags().BoolVarP(&opts.all, "all", "a", false, "显示全部网卡（含回环、未启用及 IPv6 链路本地地址）")
 	c.Flags().BoolVarP(&opts.ipv4, "ipv4", "4", false, "仅显示或查询 IPv4")
 	c.Flags().BoolVarP(&opts.ipv6, "ipv6", "6", false, "仅显示或查询 IPv6")
-	c.Flags().BoolVarP(&opts.public, "public", "p", false, "查询公网出口 IP")
+	c.Flags().BoolVarP(&opts.public, "public", "p", false, "查询公网出口 IP（同时探测直连与代理/境外出口）")
 	c.Flags().BoolVarP(&opts.geo, "geo", "g", false, "查询公网 IP 归属地、运营商与 ASN 信息")
 	c.Flags().DurationVarP(&opts.timeout, "timeout", "t", 3*time.Second, "公网 IP 查询超时时间")
 	c.Flags().BoolVar(&opts.jsonOut, "json", false, "以 JSON 格式输出结果")
@@ -158,20 +166,18 @@ func runIpinfoLocal(c *cobra.Command, opts ipinfoOptions) error {
 		return err
 	}
 
-	var publicIP string
-	var publicGeo *ipinfoGeo
+	var entries []ipinfoPublicEntry
 	if opts.public || opts.geo {
 		baseCtx := c.Context()
 		if baseCtx == nil {
 			baseCtx = context.Background()
 		}
-		publicIP, err = fetchPublicIP(baseCtx, opts)
+		entries, err = fetchPublicIPs(baseCtx, opts)
 		if err != nil {
 			return err
 		}
-		if opts.geo && publicIP != "" {
-			publicGeo, err = fetchGeoIP(baseCtx, publicIP, opts.timeout)
-			if err != nil {
+		if opts.geo && len(entries) > 0 {
+			if err := attachGeoToPublicEntries(baseCtx, entries, opts.timeout); err != nil {
 				return err
 			}
 		}
@@ -180,8 +186,13 @@ func runIpinfoLocal(c *cobra.Command, opts ipinfoOptions) error {
 	if opts.jsonOut {
 		report := ipinfoLocalReport{
 			Interfaces: ifaces,
-			PublicIP:   publicIP,
-			PublicGeo:  publicGeo,
+		}
+		if len(entries) > 0 {
+			report.PublicIP = entries[0].IP
+			report.PublicGeo = entries[0].Geo
+			if len(entries) > 1 {
+				report.PublicIPs = entries
+			}
 		}
 		enc := json.NewEncoder(c.OutOrStdout())
 		enc.SetIndent("", "  ")
@@ -216,13 +227,24 @@ func runIpinfoLocal(c *cobra.Command, opts ipinfoOptions) error {
 		}
 	}
 
-	if publicIP != "" {
-		_, _ = fmt.Fprintf(out, "\n公网出口 IP: %s\n", publicIP)
-		if publicGeo != nil {
+	if len(entries) == 1 {
+		_, _ = fmt.Fprintf(out, "\n公网出口 IP: %s\n", entries[0].IP)
+		if entries[0].Geo != nil {
 			tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
-			writeGeoFields(tw, publicGeo)
+			writeGeoFields(tw, entries[0].Geo)
 			if err := tw.Flush(); err != nil {
 				return err
+			}
+		}
+	} else if len(entries) > 1 {
+		for _, entry := range entries {
+			_, _ = fmt.Fprintf(out, "\n%s: %s\n", publicEntryHeading(entry.Label), entry.IP)
+			if entry.Geo != nil {
+				tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+				writeGeoFields(tw, entry.Geo)
+				if err := tw.Flush(); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -331,8 +353,112 @@ func netIPNetToPrefix(ipNet *net.IPNet) (netip.Prefix, bool) {
 	return netip.PrefixFrom(addr, ones), true
 }
 
-func fetchPublicIP(ctx context.Context, opts ipinfoOptions) (string, error) {
-	endpoints := resolvePublicIPEndpoints(opts)
+func publicEntryHeading(label string) string {
+	switch label {
+	case "direct":
+		return "公网出口 IP (直连)"
+	case "proxy":
+		return "公网出口 IP (代理/境外)"
+	default:
+		return "公网出口 IP"
+	}
+}
+
+func attachGeoToPublicEntries(ctx context.Context, entries []ipinfoPublicEntry, timeout time.Duration) error {
+	if len(entries) == 1 {
+		geo, err := fetchGeoIP(ctx, entries[0].IP, timeout)
+		if err != nil {
+			return err
+		}
+		entries[0].Geo = geo
+		return nil
+	}
+
+	errs := make([]error, len(entries))
+	geos := make([]*ipinfoGeo, len(entries))
+	var wg sync.WaitGroup
+	for i := range entries {
+		wg.Add(1)
+		go func(idx int, ip string) {
+			defer wg.Done()
+			geos[idx], errs[idx] = fetchGeoIP(ctx, ip, timeout)
+		}(i, entries[i].IP)
+	}
+	wg.Wait()
+
+	var firstErr error
+	succeeded := false
+	for i := range entries {
+		if errs[i] == nil {
+			entries[i].Geo = geos[i]
+			succeeded = true
+		} else if firstErr == nil {
+			firstErr = errs[i]
+		}
+	}
+	if !succeeded && firstErr != nil {
+		return firstErr
+	}
+	return nil
+}
+
+func fetchPublicIPs(ctx context.Context, opts ipinfoOptions) ([]ipinfoPublicEntry, error) {
+	hasGenericOverride := strings.TrimSpace(os.Getenv("GBIN_IPINFO_ENDPOINTS")) != ""
+	hasDirectOverride := strings.TrimSpace(os.Getenv("GBIN_IPINFO_DIRECT_ENDPOINTS")) != ""
+	hasProxyOverride := strings.TrimSpace(os.Getenv("GBIN_IPINFO_PROXY_ENDPOINTS")) != ""
+
+	if hasGenericOverride && !hasDirectOverride && !hasProxyOverride {
+		endpoints := splitEnvEndpoints("GBIN_IPINFO_ENDPOINTS", nil)
+		ip, err := racePublicIPEndpoints(ctx, endpoints, opts, true)
+		if err != nil {
+			return nil, err
+		}
+		return []ipinfoPublicEntry{{Label: "public", IP: ip}}, nil
+	}
+
+	directEndpoints := splitEnvEndpoints("GBIN_IPINFO_DIRECT_ENDPOINTS", defaultDirectPublicIPEndpoints(opts))
+	proxyEndpoints := splitEnvEndpoints("GBIN_IPINFO_PROXY_ENDPOINTS", defaultProxyPublicIPEndpoints(opts))
+
+	var (
+		directIP  string
+		directErr error
+		proxyIP   string
+		proxyErr  error
+		wg        sync.WaitGroup
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		directIP, directErr = racePublicIPEndpoints(ctx, directEndpoints, opts, false)
+	}()
+	go func() {
+		defer wg.Done()
+		proxyIP, proxyErr = racePublicIPEndpoints(ctx, proxyEndpoints, opts, true)
+	}()
+	wg.Wait()
+
+	switch {
+	case directErr == nil && proxyErr == nil:
+		if directIP == proxyIP {
+			return []ipinfoPublicEntry{{Label: "public", IP: directIP}}, nil
+		}
+		return []ipinfoPublicEntry{
+			{Label: "direct", IP: directIP},
+			{Label: "proxy", IP: proxyIP},
+		}, nil
+	case directErr == nil:
+		return []ipinfoPublicEntry{{Label: "public", IP: directIP}}, nil
+	case proxyErr == nil:
+		return []ipinfoPublicEntry{{Label: "public", IP: proxyIP}}, nil
+	default:
+		if directErr != nil {
+			return nil, directErr
+		}
+		return nil, proxyErr
+	}
+}
+
+func racePublicIPEndpoints(ctx context.Context, endpoints []string, opts ipinfoOptions, useProxy bool) (string, error) {
 	if len(endpoints) == 0 {
 		return "", fmt.Errorf("查询公网出口 IP 失败：没有可用查询端点")
 	}
@@ -350,6 +476,9 @@ func fetchPublicIP(ctx context.Context, opts ipinfoOptions) (string, error) {
 			return dialer.DialContext(dialCtx, network, addr)
 		},
 		DisableKeepAlives: true,
+	}
+	if useProxy {
+		transport.Proxy = http.ProxyFromEnvironment
 	}
 	defer transport.CloseIdleConnections()
 
@@ -427,26 +556,31 @@ func fetchPublicIPFromEndpoint(ctx context.Context, client *http.Client, endpoin
 	return addr.String(), nil
 }
 
-func defaultPublicIPEndpoints(opts ipinfoOptions) []string {
+func defaultDirectPublicIPEndpoints(opts ipinfoOptions) []string {
 	if opts.ipv6 {
 		return []string{
 			"https://6.ipw.cn",
+		}
+	}
+	return []string{
+		"https://myip.ipip.net/s",
+		"https://4.ipw.cn",
+	}
+}
+
+func defaultProxyPublicIPEndpoints(opts ipinfoOptions) []string {
+	if opts.ipv6 {
+		return []string{
 			"https://ifconfig.me/ip",
 			"https://icanhazip.com",
 			"https://api64.ipify.org",
 		}
 	}
 	return []string{
-		"https://myip.ipip.net/s",
-		"https://4.ipw.cn",
 		"https://ifconfig.me/ip",
 		"https://icanhazip.com",
 		"https://api.ipify.org",
 	}
-}
-
-func resolvePublicIPEndpoints(opts ipinfoOptions) []string {
-	return splitEnvEndpoints("GBIN_IPINFO_ENDPOINTS", defaultPublicIPEndpoints(opts))
 }
 
 func resolveGeoIPEndpoints() []string {
@@ -488,6 +622,7 @@ func fetchGeoIP(ctx context.Context, ip string, timeout time.Duration) (*ipinfoG
 	}
 
 	transport := &http.Transport{
+		Proxy:             http.ProxyFromEnvironment,
 		DisableKeepAlives: true,
 	}
 	defer transport.CloseIdleConnections()

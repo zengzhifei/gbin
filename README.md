@@ -125,8 +125,8 @@ gbin xrun -c 4 -f hosts.txt --fail-fast ping -c 1 {}                  # 任一�
 ```sh
 gbin ipinfo                         # 查看本机活跃网卡 IPv4/IPv6 地址
 gbin ipinfo -a                      # 查看全部网卡（含回环、未启用及链路本地地址）
-gbin ipinfo -p -4                   # 查询公网出口 IPv4 地址
-gbin ipinfo -p -g                   # 查询本机公网出口 IP 及归属地、运营商、ASN
+gbin ipinfo -p -4                   # 查询公网出口 IPv4 地址（同时探测直连与代理出口）
+gbin ipinfo -p -g                   # 查询本机公网出口 IP（直连+代理）及归属地、运营商、ASN
 gbin ipinfo -g 8.8.8.8              # 查询指定公网 IP 的归属地、运营商与 ASN
 gbin ipinfo 192.168.1.10/24         # 解析 IPv4 CIDR 网段、掩码与可用范围
 gbin ipinfo 2001:db8::1/64 --json   # 以 JSON 格式输出子网或地址信息
