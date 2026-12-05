@@ -9,8 +9,10 @@ import (
 	"mime/multipart"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -40,6 +42,7 @@ var addrPattern = regexp.MustCompile(`http://127\.0\.0\.1:\d+`)
 
 func startTestHttpfs(t *testing.T, args ...string) (baseURL string, out *syncBuffer, stop func()) {
 	t.Helper()
+	t.Setenv("HOME", t.TempDir())
 
 	ctx, cancel := context.WithCancel(context.Background())
 	out = &syncBuffer{}
@@ -359,6 +362,7 @@ func TestHttpfsPathTraversalProtection(t *testing.T) {
 }
 
 func TestHttpfsArgValidationErrors(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	root := t.TempDir()
 	filePath := filepath.Join(root, "afile.txt")
 	if err := os.WriteFile(filePath, []byte("x"), 0644); err != nil {
@@ -378,5 +382,192 @@ func TestHttpfsArgValidationErrors(t *testing.T) {
 		if err := runHttpfsError(t, args...); err == nil {
 			t.Fatalf("expected error for args %v, got nil", args)
 		}
+	}
+}
+
+func buildTestGbin(t *testing.T) string {
+	t.Helper()
+	binPath := filepath.Join(t.TempDir(), "gbin")
+	cmd := exec.Command("go", "build", "-o", binPath, "..")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("go build failed: %v\n%s", err, string(out))
+	}
+	return binPath
+}
+
+func runGbinCmd(t *testing.T, binPath, home string, args ...string) (string, error) {
+	t.Helper()
+	cmd := exec.Command(binPath, args...)
+	cmd.Env = append(os.Environ(), "HOME="+home)
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
+
+var (
+	pidPattern  = regexp.MustCompile(`PID:\s*(\d+)`)
+	portPattern = regexp.MustCompile(`http://127\.0\.0\.1:(\d+)`)
+)
+
+func TestHttpfsDaemonListShowPassAndStop(t *testing.T) {
+	binPath := buildTestGbin(t)
+	home := t.TempDir()
+	serveDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(serveDir, "note.txt"), []byte("daemon-ok"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() {
+		_, _ = runGbinCmd(t, binPath, home, "httpfs", "stop", "--all")
+	})
+
+	startOut, err := runGbinCmd(t, binPath, home,
+		"httpfs", "-d", "--host", "127.0.0.1", "--port", "0",
+		"--user", "alice", "--pass", "s3cr3t", serveDir,
+	)
+	if err != nil {
+		t.Fatalf("daemon start failed: %v\n%s", err, startOut)
+	}
+
+	pidMatch := pidPattern.FindStringSubmatch(startOut)
+	portMatch := portPattern.FindStringSubmatch(startOut)
+	if pidMatch == nil || portMatch == nil {
+		t.Fatalf("unexpected daemon start output:\n%s", startOut)
+	}
+	pid := pidMatch[1]
+	port := portMatch[1]
+	baseURL := "http://127.0.0.1:" + port
+	if !strings.Contains(startOut, filepath.Join(home, ".gbin", "state", "httpfs")) {
+		t.Fatalf("expected log path in output:\n%s", startOut)
+	}
+
+	// 验证后台服务与 Basic Auth 正常工作
+	unauthResp, err := http.Get(baseURL + "/note.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = unauthResp.Body.Close()
+	if unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated status = %d, want 401", unauthResp.StatusCode)
+	}
+
+	req, _ := http.NewRequest(http.MethodGet, baseURL+"/note.txt", nil)
+	req.SetBasicAuth("alice", "s3cr3t")
+	authResp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authBody, _ := io.ReadAll(authResp.Body)
+	_ = authResp.Body.Close()
+	if authResp.StatusCode != http.StatusOK || string(authBody) != "daemon-ok" {
+		t.Fatalf("authenticated request got status=%d body=%q", authResp.StatusCode, string(authBody))
+	}
+
+	// list 默认脱敏密码
+	listOut, err := runGbinCmd(t, binPath, home, "httpfs", "list")
+	if err != nil {
+		t.Fatalf("httpfs list failed: %v\n%s", err, listOut)
+	}
+	for _, want := range []string{pid, port, "alice:******", "--show-pass"} {
+		if !strings.Contains(listOut, want) {
+			t.Fatalf("httpfs list missing %q:\n%s", want, listOut)
+		}
+	}
+	if strings.Contains(listOut, "s3cr3t") {
+		t.Fatalf("httpfs list should mask password:\n%s", listOut)
+	}
+
+	// list --show-pass 显示明文密码
+	listPlainOut, err := runGbinCmd(t, binPath, home, "httpfs", "list", "--show-pass")
+	if err != nil {
+		t.Fatalf("httpfs list --show-pass failed: %v\n%s", err, listPlainOut)
+	}
+	if !strings.Contains(listPlainOut, "alice:s3cr3t") {
+		t.Fatalf("httpfs list --show-pass missing plaintext credentials:\n%s", listPlainOut)
+	}
+
+	// 单实例可免参数 stop
+	stopOut, err := runGbinCmd(t, binPath, home, "httpfs", "stop")
+	if err != nil {
+		t.Fatalf("httpfs stop failed: %v\n%s", err, stopOut)
+	}
+	if !strings.Contains(stopOut, pid) || !strings.Contains(stopOut, port) {
+		t.Fatalf("unexpected stop output:\n%s", stopOut)
+	}
+
+	// 服务已关闭，HTTP 请求应失败，list 应为空
+	if resp, err := http.Get(baseURL + "/note.txt"); err == nil {
+		_ = resp.Body.Close()
+		t.Fatalf("expected stopped daemon to refuse connections")
+	}
+	afterListOut, err := runGbinCmd(t, binPath, home, "httpfs", "list")
+	if err != nil {
+		t.Fatalf("httpfs list after stop failed: %v\n%s", err, afterListOut)
+	}
+	if !strings.Contains(afterListOut, "当前没有运行中的 httpfs 实例") {
+		t.Fatalf("expected empty list after stop:\n%s", afterListOut)
+	}
+}
+
+func TestHttpfsStopMultipleAndAll(t *testing.T) {
+	binPath := buildTestGbin(t)
+	home := t.TempDir()
+	dir1 := t.TempDir()
+	dir2 := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir1, "a.txt"), []byte("one"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir2, "b.txt"), []byte("two"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() {
+		_, _ = runGbinCmd(t, binPath, home, "httpfs", "stop", "--all")
+	})
+
+	out1, err := runGbinCmd(t, binPath, home, "httpfs", "-d", "--host", "127.0.0.1", "--port", "0", dir1)
+	if err != nil {
+		t.Fatalf("start daemon 1 failed: %v\n%s", err, out1)
+	}
+	out2, err := runGbinCmd(t, binPath, home, "httpfs", "-d", "--host", "127.0.0.1", "--port", "0", dir2)
+	if err != nil {
+		t.Fatalf("start daemon 2 failed: %v\n%s", err, out2)
+	}
+
+	port1 := portPattern.FindStringSubmatch(out1)[1]
+	port2 := portPattern.FindStringSubmatch(out2)[1]
+	if _, err := strconv.Atoi(port1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := strconv.Atoi(port2); err != nil {
+		t.Fatal(err)
+	}
+
+	// 多实例时无参数 stop 应报错提示
+	noArgOut, err := runGbinCmd(t, binPath, home, "httpfs", "stop")
+	if err == nil || !strings.Contains(noArgOut, "存在多个运行中的实例") {
+		t.Fatalf("expected error on ambiguous stop, err=%v out:\n%s", err, noArgOut)
+	}
+
+	// 按端口关闭第一个，第二个继续运行
+	if stop1Out, err := runGbinCmd(t, binPath, home, "httpfs", "stop", port1); err != nil {
+		t.Fatalf("stop port %s failed: %v\n%s", port1, err, stop1Out)
+	}
+	if resp, err := http.Get("http://127.0.0.1:" + port1 + "/a.txt"); err == nil {
+		_ = resp.Body.Close()
+		t.Fatalf("expected instance 1 to be stopped")
+	}
+	resp2, err := http.Get("http://127.0.0.1:" + port2 + "/b.txt")
+	if err != nil {
+		t.Fatalf("instance 2 should still be alive: %v", err)
+	}
+	_ = resp2.Body.Close()
+
+	// --all 关闭全部剩余实例
+	if stopAllOut, err := runGbinCmd(t, binPath, home, "httpfs", "stop", "--all"); err != nil {
+		t.Fatalf("stop --all failed: %v\n%s", err, stopAllOut)
+	}
+	if resp, err := http.Get("http://127.0.0.1:" + port2 + "/b.txt"); err == nil {
+		_ = resp.Body.Close()
+		t.Fatalf("expected instance 2 to be stopped after --all")
 	}
 }

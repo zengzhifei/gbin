@@ -6,6 +6,7 @@ import (
 	"crypto/md5"
 	"crypto/subtle"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"html/template"
@@ -14,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path"
 	"path/filepath"
@@ -22,10 +24,13 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"text/tabwriter"
 	"time"
 
 	"github.com/spf13/cobra"
 
+	"github.com/zengzhifei/gbin/internal/config"
+	"github.com/zengzhifei/gbin/internal/fsutil"
 	"github.com/zengzhifei/gbin/internal/registry"
 )
 
@@ -33,7 +38,14 @@ func init() {
 	registry.Register(registry.Spec{New: NewHttpfs})
 }
 
-// NewHttpfs 定义轻量 HTTP 文件服务命令 httpfs，支持目录浏览、文件上传下载与 Basic Auth。
+const (
+	envHttpfsDaemonChild = "GBIN_HTTPFS_DAEMON_CHILD"
+	envHttpfsPass        = "GBIN_HTTPFS_PASS"
+	envHttpfsReadyFile   = "GBIN_HTTPFS_READY_FILE"
+	envHttpfsLogFile     = "GBIN_HTTPFS_LOG_FILE"
+)
+
+// NewHttpfs 定义轻量 HTTP 文件服务命令 httpfs，支持目录浏览、文件上传下载、Basic Auth 与后台实例管理。
 func NewHttpfs() *cobra.Command {
 	var (
 		dirFlag  string
@@ -43,17 +55,25 @@ func NewHttpfs() *cobra.Command {
 		pass     string
 		readOnly bool
 		noMD5    bool
+		daemon   bool
 	)
 
 	cmd := &cobra.Command{
 		Use:   "httpfs [目录]",
 		Short: "启动轻量 HTTP 文件服务（支持目录浏览、上传下载与 Basic 认证）",
 		Example: "  gbin httpfs                            # 以当前目录启动文件服务（默认 8899 端口）\n" +
-			"  gbin httpfs ./dist -p 8080             # 指定目录和监听端口\n" +
+			"  gbin httpfs ./dist -p 8080 -d          # 指定目录和端口并后台运行\n" +
 			"  gbin httpfs --user admin --pass secret # 启用 Basic Auth 认证\n" +
-			"  gbin httpfs --read-only                # 只读模式，禁用文件上传",
+			"  gbin httpfs --read-only                # 只读模式，禁用文件上传\n" +
+			"  gbin httpfs list --show-pass           # 查看运行中实例与账号密码\n" +
+			"  gbin httpfs stop                       # 关闭运行中的 httpfs 实例",
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(c *cobra.Command, args []string) error {
+			daemonChild := os.Getenv(envHttpfsDaemonChild) == "1"
+			if daemonChild && user != "" && pass == "" {
+				pass = os.Getenv(envHttpfsPass)
+			}
+
 			if port < 0 || port > 65535 {
 				return fmt.Errorf("--port 端口超出有效范围 (0-65535): %d", port)
 			}
@@ -83,6 +103,18 @@ func NewHttpfs() *cobra.Command {
 				return fmt.Errorf("目标路径不是目录: %s", rootAbs)
 			}
 
+			if daemon && !daemonChild {
+				return startHttpfsDaemon(c.OutOrStdout(), httpfsLaunchOpts{
+					rootAbs:  rootAbs,
+					port:     port,
+					host:     host,
+					user:     user,
+					pass:     pass,
+					readOnly: readOnly,
+					noMD5:    noMD5,
+				})
+			}
+
 			listenHost := host
 			if listenHost == "" {
 				listenHost = "0.0.0.0"
@@ -95,6 +127,30 @@ func NewHttpfs() *cobra.Command {
 			actualPort := port
 			if tcpAddr, ok := ln.Addr().(*net.TCPAddr); ok {
 				actualPort = tcpAddr.Port
+			}
+
+			inst := httpfsInstance{
+				PID:       os.Getpid(),
+				Host:      listenHost,
+				Port:      actualPort,
+				Dir:       rootAbs,
+				AuthUser:  user,
+				AuthPass:  pass,
+				ReadOnly:  readOnly,
+				Daemon:    daemonChild,
+				LogFile:   os.Getenv(envHttpfsLogFile),
+				StartedAt: time.Now(),
+			}
+			if err := saveHttpfsInstance(inst); err != nil {
+				_ = ln.Close()
+				return fmt.Errorf("保存实例状态失败: %w", err)
+			}
+			defer func() { _ = removeHttpfsInstance(inst.PID) }()
+
+			if readyFile := os.Getenv(envHttpfsReadyFile); daemonChild && readyFile != "" {
+				if data, err := json.Marshal(inst); err == nil {
+					_ = fsutil.Write(readyFile, data, 0600)
+				}
 			}
 
 			var outMu sync.Mutex
@@ -159,8 +215,453 @@ func NewHttpfs() *cobra.Command {
 	cmd.Flags().StringVar(&pass, "pass", "", "Basic Auth 密码（需与 --user 成对使用）")
 	cmd.Flags().BoolVar(&readOnly, "read-only", false, "只读模式，禁用文件上传")
 	cmd.Flags().BoolVar(&noMD5, "no-md5", false, "目录列表不计算文件 MD5")
+	cmd.Flags().BoolVarP(&daemon, "daemon", "d", false, "后台运行服务，日志写入 ~/.gbin/state/httpfs/")
+
+	cmd.AddCommand(newHttpfsListCmd(), newHttpfsStopCmd())
 
 	return cmd
+}
+
+type httpfsLaunchOpts struct {
+	rootAbs  string
+	port     int
+	host     string
+	user     string
+	pass     string
+	readOnly bool
+	noMD5    bool
+}
+
+type httpfsInstance struct {
+	PID       int       `json:"pid"`
+	Host      string    `json:"host"`
+	Port      int       `json:"port"`
+	Dir       string    `json:"dir"`
+	AuthUser  string    `json:"auth_user,omitempty"`
+	AuthPass  string    `json:"auth_pass,omitempty"`
+	ReadOnly  bool      `json:"read_only"`
+	Daemon    bool      `json:"daemon"`
+	LogFile   string    `json:"log_file,omitempty"`
+	StartedAt time.Time `json:"started_at"`
+}
+
+func httpfsStateDir() (string, error) {
+	home, err := config.Home()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, "state", "httpfs"), nil
+}
+
+func httpfsInstancePath(stateDir string, pid int) string {
+	return filepath.Join(stateDir, fmt.Sprintf("pid-%d.json", pid))
+}
+
+func saveHttpfsInstance(inst httpfsInstance) error {
+	stateDir, err := httpfsStateDir()
+	if err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(inst, "", "  ")
+	if err != nil {
+		return err
+	}
+	lockPath := filepath.Join(stateDir, ".lock")
+	return fsutil.WithLock(lockPath, func() error {
+		return fsutil.Write(httpfsInstancePath(stateDir, inst.PID), data, 0600)
+	})
+}
+
+func removeHttpfsInstance(pid int) error {
+	stateDir, err := httpfsStateDir()
+	if err != nil {
+		return err
+	}
+	lockPath := filepath.Join(stateDir, ".lock")
+	return fsutil.WithLock(lockPath, func() error {
+		err := os.Remove(httpfsInstancePath(stateDir, pid))
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	})
+}
+
+func loadAliveHttpfsInstances() ([]httpfsInstance, error) {
+	stateDir, err := httpfsStateDir()
+	if err != nil {
+		return nil, err
+	}
+	if _, err := os.Stat(stateDir); os.IsNotExist(err) {
+		return nil, nil
+	}
+
+	var instances []httpfsInstance
+	lockPath := filepath.Join(stateDir, ".lock")
+	err = fsutil.WithLock(lockPath, func() error {
+		entries, err := os.ReadDir(stateDir)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return err
+		}
+		for _, entry := range entries {
+			if entry.IsDir() {
+				continue
+			}
+			name := entry.Name()
+			if !strings.HasPrefix(name, "pid-") || !strings.HasSuffix(name, ".json") {
+				continue
+			}
+			fullPath := filepath.Join(stateDir, name)
+			data, err := os.ReadFile(fullPath)
+			if err != nil {
+				continue
+			}
+			var inst httpfsInstance
+			if err := json.Unmarshal(data, &inst); err != nil || !isProcessAlive(inst.PID) {
+				_ = os.Remove(fullPath)
+				continue
+			}
+			instances = append(instances, inst)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	sort.Slice(instances, func(i, j int) bool {
+		if instances[i].Port != instances[j].Port {
+			return instances[i].Port < instances[j].Port
+		}
+		return instances[i].PID < instances[j].PID
+	})
+	return instances, nil
+}
+
+func isProcessAlive(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	err := syscall.Kill(pid, 0)
+	return err == nil || errors.Is(err, syscall.EPERM)
+}
+
+func startHttpfsDaemon(out io.Writer, opts httpfsLaunchOpts) error {
+	exePath, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("定位可执行文件失败: %w", err)
+	}
+	if realPath, err := filepath.EvalSymlinks(exePath); err == nil {
+		exePath = realPath
+	}
+
+	stateDir, err := httpfsStateDir()
+	if err != nil {
+		return fmt.Errorf("定位状态目录失败: %w", err)
+	}
+	if err := os.MkdirAll(stateDir, 0700); err != nil {
+		return fmt.Errorf("创建状态目录失败: %w", err)
+	}
+
+	logName := fmt.Sprintf("httpfs-%d.log", time.Now().UnixNano())
+	if opts.port > 0 {
+		logName = fmt.Sprintf("httpfs-%d.log", opts.port)
+	}
+	logPath := filepath.Join(stateDir, logName)
+	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil {
+		return fmt.Errorf("打开日志文件失败: %w", err)
+	}
+
+	readyTmp, err := os.CreateTemp(stateDir, ".ready-*")
+	if err != nil {
+		_ = logFile.Close()
+		return fmt.Errorf("创建就绪信号文件失败: %w", err)
+	}
+	readyPath := readyTmp.Name()
+	_ = readyTmp.Close()
+	_ = os.Remove(readyPath)
+	defer os.Remove(readyPath)
+
+	childArgs := []string{"httpfs", "--dir", opts.rootAbs, "--port", strconv.Itoa(opts.port)}
+	if opts.host != "" {
+		childArgs = append(childArgs, "--host", opts.host)
+	}
+	if opts.user != "" {
+		childArgs = append(childArgs, "--user", opts.user)
+	}
+	if opts.readOnly {
+		childArgs = append(childArgs, "--read-only")
+	}
+	if opts.noMD5 {
+		childArgs = append(childArgs, "--no-md5")
+	}
+
+	var childEnv []string
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(kv, "GBIN_HTTPFS_") {
+			continue
+		}
+		childEnv = append(childEnv, kv)
+	}
+	childEnv = append(childEnv,
+		envHttpfsDaemonChild+"=1",
+		envHttpfsReadyFile+"="+readyPath,
+		envHttpfsLogFile+"="+logPath,
+	)
+	if opts.pass != "" {
+		childEnv = append(childEnv, envHttpfsPass+"="+opts.pass)
+	}
+
+	child := exec.Command(exePath, childArgs...)
+	child.Stdout = logFile
+	child.Stderr = logFile
+	child.Env = childEnv
+	child.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+
+	if err := child.Start(); err != nil {
+		_ = logFile.Close()
+		return fmt.Errorf("启动后台进程失败: %w", err)
+	}
+	_ = logFile.Close()
+
+	waitCh := make(chan error, 1)
+	go func() {
+		waitCh <- child.Wait()
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if inst, ok := readReadyInstance(readyPath); ok {
+			printHttpfsDaemonBanner(out, inst, opts.host)
+			return nil
+		}
+		select {
+		case err := <-waitCh:
+			if inst, ok := readReadyInstance(readyPath); ok {
+				printHttpfsDaemonBanner(out, inst, opts.host)
+				return nil
+			}
+			return formatDaemonStartError(err, logPath)
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+
+	_ = child.Process.Kill()
+	<-waitCh
+	return formatDaemonStartError(errors.New("等待后台服务就绪超时"), logPath)
+}
+
+func readReadyInstance(readyPath string) (httpfsInstance, bool) {
+	data, err := os.ReadFile(readyPath)
+	if err != nil || len(data) == 0 {
+		return httpfsInstance{}, false
+	}
+	var inst httpfsInstance
+	if err := json.Unmarshal(data, &inst); err != nil || inst.Port <= 0 {
+		return httpfsInstance{}, false
+	}
+	return inst, true
+}
+
+func formatDaemonStartError(err error, logPath string) error {
+	logData, readErr := os.ReadFile(logPath)
+	detail := strings.TrimSpace(string(logData))
+	if readErr == nil && detail != "" {
+		return fmt.Errorf("后台启动失败 (%v): %s", err, detail)
+	}
+	return fmt.Errorf("后台启动失败: %w", err)
+}
+
+func printHttpfsDaemonBanner(out io.Writer, inst httpfsInstance, rawHost string) {
+	logf := func(format string, a ...any) {
+		_, _ = fmt.Fprintf(out, format, a...)
+	}
+	logf("后台服务已启动 (PID: %d)\n", inst.PID)
+	logf("服务目录: %s\n", inst.Dir)
+	if rawHost == "" || rawHost == "0.0.0.0" || rawHost == "::" {
+		logf("访问地址: http://127.0.0.1:%d\n", inst.Port)
+		for _, ip := range localIPv4Addrs() {
+			logf("局域网地址: http://%s:%d\n", ip, inst.Port)
+		}
+	} else {
+		logf("访问地址: http://%s\n", net.JoinHostPort(rawHost, strconv.Itoa(inst.Port)))
+	}
+	authLabel := "未启用"
+	if inst.AuthUser != "" {
+		authLabel = "已启用"
+	}
+	modeLabel := "读写（支持上传）"
+	if inst.ReadOnly {
+		modeLabel = "只读（禁止上传）"
+	}
+	logf("Basic Auth: %s | 模式: %s\n", authLabel, modeLabel)
+	if inst.LogFile != "" {
+		logf("日志文件: %s\n", inst.LogFile)
+	}
+	logf("停止命令: gbin httpfs stop %d\n", inst.Port)
+}
+
+func newHttpfsListCmd() *cobra.Command {
+	var showPass bool
+	cmd := &cobra.Command{
+		Use:   "list",
+		Short: "查看当前运行中的 httpfs 实例",
+		Args:  cobra.NoArgs,
+		RunE: func(c *cobra.Command, _ []string) error {
+			instances, err := loadAliveHttpfsInstances()
+			if err != nil {
+				return err
+			}
+			out := c.OutOrStdout()
+			if len(instances) == 0 {
+				_, err := fmt.Fprintln(out, "当前没有运行中的 httpfs 实例")
+				return err
+			}
+
+			tw := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
+			_, _ = fmt.Fprintln(tw, "PID\t端口\t模式\t认证\t目录\t启动时间\t日志")
+			hasAuth := false
+			for _, inst := range instances {
+				mode := "前台"
+				if inst.Daemon {
+					mode = "后台"
+				}
+				if inst.ReadOnly {
+					mode += "/只读"
+				}
+				auth := "-"
+				if inst.AuthUser != "" {
+					hasAuth = true
+					if showPass {
+						auth = inst.AuthUser + ":" + inst.AuthPass
+					} else {
+						auth = inst.AuthUser + ":******"
+					}
+				}
+				logCol := inst.LogFile
+				if logCol == "" {
+					logCol = "-"
+				}
+				_, _ = fmt.Fprintf(tw, "%d\t%d\t%s\t%s\t%s\t%s\t%s\n",
+					inst.PID,
+					inst.Port,
+					mode,
+					auth,
+					inst.Dir,
+					inst.StartedAt.Format("2006-01-02 15:04:05"),
+					logCol,
+				)
+			}
+			if err := tw.Flush(); err != nil {
+				return err
+			}
+			if hasAuth && !showPass {
+				_, _ = fmt.Fprintln(out, "\n提示: 使用 gbin httpfs list --show-pass 查看明文账号密码")
+			}
+			return nil
+		},
+	}
+	cmd.Flags().BoolVar(&showPass, "show-pass", false, "显示明文账号密码")
+	return cmd
+}
+
+func newHttpfsStopCmd() *cobra.Command {
+	var stopAll bool
+	cmd := &cobra.Command{
+		Use:   "stop [端口|PID]",
+		Short: "停止运行中的 httpfs 实例",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(c *cobra.Command, args []string) error {
+			if stopAll && len(args) > 0 {
+				return fmt.Errorf("不能同时指定 --all 与端口/PID")
+			}
+
+			instances, err := loadAliveHttpfsInstances()
+			if err != nil {
+				return err
+			}
+			out := c.OutOrStdout()
+
+			var targets []httpfsInstance
+			switch {
+			case stopAll:
+				if len(instances) == 0 {
+					_, err := fmt.Fprintln(out, "当前没有运行中的 httpfs 实例")
+					return err
+				}
+				targets = instances
+			case len(args) == 0:
+				switch len(instances) {
+				case 0:
+					_, err := fmt.Fprintln(out, "当前没有运行中的 httpfs 实例")
+					return err
+				case 1:
+					targets = instances
+				default:
+					var desc []string
+					for _, inst := range instances {
+						desc = append(desc, fmt.Sprintf("端口 %d (PID %d)", inst.Port, inst.PID))
+					}
+					return fmt.Errorf("存在多个运行中的实例 (%s)，请指定端口/PID 或使用 --all", strings.Join(desc, ", "))
+				}
+			default:
+				val, err := strconv.Atoi(args[0])
+				if err != nil || val <= 0 {
+					return fmt.Errorf("无效的端口或 PID: %s", args[0])
+				}
+				for _, inst := range instances {
+					if inst.Port == val || inst.PID == val {
+						targets = append(targets, inst)
+					}
+				}
+				if len(targets) == 0 {
+					return fmt.Errorf("未找到端口或 PID 为 %d 的运行中实例", val)
+				}
+			}
+
+			for _, inst := range targets {
+				if err := stopHttpfsProcess(inst.PID); err != nil {
+					return fmt.Errorf("停止实例失败 (PID %d, 端口 %d): %w", inst.PID, inst.Port, err)
+				}
+				_ = removeHttpfsInstance(inst.PID)
+				_, _ = fmt.Fprintf(out, "已停止 httpfs 实例 (PID: %d, 端口: %d, 目录: %s)\n", inst.PID, inst.Port, inst.Dir)
+			}
+			return nil
+		},
+	}
+	cmd.Flags().BoolVar(&stopAll, "all", false, "停止全部运行中的 httpfs 实例")
+	return cmd
+}
+
+func stopHttpfsProcess(pid int) error {
+	if err := syscall.Kill(pid, syscall.SIGTERM); err != nil {
+		if errors.Is(err, syscall.ESRCH) {
+			return nil
+		}
+		return err
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if !isProcessAlive(pid) {
+			return nil
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+		return err
+	}
+	killDeadline := time.Now().Add(1 * time.Second)
+	for time.Now().Before(killDeadline) {
+		if !isProcessAlive(pid) {
+			return nil
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	return fmt.Errorf("进程 %d 未在超时内退出", pid)
 }
 
 type httpfsConfig struct {

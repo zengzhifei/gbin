@@ -102,9 +102,12 @@ gbin sdu -e .git -e node_modules    # 排除指定目录或匹配模式
 
 ```sh
 gbin httpfs                         # 以当前目录启动文件服务（默认 8899 端口）
-gbin httpfs ./dist -p 8080          # 指定服务目录与监听端口
+gbin httpfs ./dist -p 8080 -d       # 指定目录和端口并后台运行
 gbin httpfs --user admin --pass 123 # 启用 HTTP Basic Auth 认证
 gbin httpfs --read-only             # 只读模式，禁用网页上传
+gbin httpfs list                    # 查看运行中的实例（密码默认脱敏）
+gbin httpfs list --show-pass        # 查看运行中的实例与明文账号密码
+gbin httpfs stop                    # 关闭单个实例（多实例可指定端口/PID 或 --all）
 ```
 
 ### 别名管理（`gbin alias`）
