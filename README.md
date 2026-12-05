@@ -4,7 +4,7 @@
 
 ## 安装方式
 
-### 1. 一键脚本安装（通过 GitHub Release）
+### 1. 一键脚本安装（推荐，通过 GitHub Release）
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/zengzhifei/gbin/main/scripts/install.sh | sh
@@ -12,19 +12,27 @@ curl -fsSL https://raw.githubusercontent.com/zengzhifei/gbin/main/scripts/instal
 
 > 可通过环境变量 `GBIN_VERSION=vX.Y.Z` 指定安装版本，默认安装最新 Release，并自动校验 SHA-256。
 
-### 2. 从源码构建安装
+### 2. 手动下载 Release 包安装
+
+适用于离线环境或不方便执行在线脚本的场景：从 [GitHub Releases](https://github.com/zengzhifei/gbin/releases) 下载对应系统的 `gbin-vX.Y.Z-<os>-<arch>.tar.gz`，解压后安装：
 
 ```sh
-make build                     # 编译生成 dist/gbin
-./dist/gbin install --dry-run  # 可选：预览安装计划，不修改文件
-./dist/gbin install            # 安装到 ~/.gbin 并写入 Shell 启动文件
+tar -xzf gbin-vX.Y.Z-<os>-<arch>.tar.gz
+cd gbin-vX.Y.Z-<os>-<arch>
+xattr -d com.apple.quarantine ./gbin   # 仅 macOS 需要：解除浏览器下载的隔离属性
+./gbin install --dry-run              # 可选：预览安装计划，不修改文件
+./gbin install                        # 安装到 ~/.gbin 并写入 Shell 启动文件
 ```
+
+> **macOS 安全提示**：Release 产物未经过 Apple 签名与公证，通过浏览器下载后直接运行 `./gbin` 可能会触发 Gatekeeper 拦截（“无法验证开发者”）。除上述 `xattr -d com.apple.quarantine ./gbin` 命令外，也可在「系统设置 → 隐私与安全性」中点击“仍要打开”。
 
 安装完成后，按终端高亮打印的 `source` 命令执行即可在当前终端立即生效（例如 zsh 执行 `source ~/.gbin/shell/init.zsh`），之后新开终端会自动加载。
 
 可选安装参数：
 - `--shell bash|zsh|fish|none`：指定目标 Shell（默认 `auto` 自动识别）
 - `--profile PATH`：指定写入加载代码的 Shell 启动文件
+
+> 如需从源码自行构建，可在仓库根目录执行 `make build && ./dist/gbin install`。
 
 ### 3. 更新
 
@@ -47,7 +55,7 @@ gbin uninstall             # 删除受管二进制、软链、补全和启动文
 
 ## 使用方法
 
-支持 `gbin <命令>`（如 `gbin scd`）和直接调用 `<命令>`（如 `scd`、`saferm`、`runcmd`、`sdu`）两种方式，并自动安装命令行 Tab 补全。
+支持 `gbin <命令>`（如 `gbin scd`）和直接调用 `<命令>`（如 `scd`、`saferm`、`runcmd`、`sdu`、`httpfs`）两种方式，并自动安装命令行 Tab 补全。
 
 ### saferm
 
@@ -88,6 +96,15 @@ gbin sdu /var/log -d 2              # 指定目标路径并展开 2 层深度
 gbin sdu -n 10 -m 10M               # 仅显示前 10 个且大于等于 10MiB 的条目
 gbin sdu -D                         # 仅展示目录，不单独列出文件
 gbin sdu -e .git -e node_modules    # 排除指定目录或匹配模式
+```
+
+### httpfs
+
+```sh
+gbin httpfs                         # 以当前目录启动文件服务（默认 8899 端口）
+gbin httpfs ./dist -p 8080          # 指定服务目录与监听端口
+gbin httpfs --user admin --pass 123 # 启用 HTTP Basic Auth 认证
+gbin httpfs --read-only             # 只读模式，禁用网页上传
 ```
 
 ### 别名管理（`gbin alias`）
