@@ -23,6 +23,8 @@ gbin/
 ├── commands/
 │   ├── httpfs.go               # 轻量 HTTP 文件服务（目录浏览、上传下载、Basic Auth 与后台实例管理）
 │   ├── httpfs_test.go          # httpfs 黑盒单元测试
+│   ├── ipinfo.go               # 本机网卡 IP 速查、可选公网出口 IP 查询与 CIDR 子网计算
+│   ├── ipinfo_test.go          # ipinfo 黑盒单元测试
 │   ├── runcmd.go               # 任务模板插值、list 子命令与原生管道调用
 │   ├── runcmd_test.go          # runcmd 黑盒单元测试（含子进程桩）
 │   ├── saferm.go               # 私有回收站、-rf/--raw 兼容、跨卷安全复制、list/restore/clean

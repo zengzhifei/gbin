@@ -55,7 +55,7 @@ gbin uninstall             # 删除受管二进制、软链、补全和启动文
 
 ## 使用方法
 
-支持 `gbin <命令>`（如 `gbin scd`）和直接调用 `<命令>`（如 `scd`、`saferm`、`runcmd`、`sdu`、`httpfs`、`xrun`）两种方式，并自动安装命令行 Tab 补全。
+支持 `gbin <命令>`（如 `gbin scd`）和直接调用 `<命令>`（如 `scd`、`saferm`、`runcmd`、`sdu`、`httpfs`、`xrun`、`ipinfo`）两种方式，并自动安装命令行 Tab 补全。
 
 ### saferm
 
@@ -118,6 +118,18 @@ gbin xrun -c 4 -n 10 -- echo "任务 {#}"                                # 用 {
 cat hosts.txt | gbin xrun -c 8 --tag ssh {} uptime                    # 从管道按行读取并用 --tag 标记输出
 gbin xrun -c 4 -f urls.txt -t 5s curl -fsSL                           # 从文件读取输入（未写 {} 自动追加到末尾）
 gbin xrun -c 4 -f hosts.txt --fail-fast ping -c 1 {}                  # 任一任务失败立即取消剩余任务
+```
+
+### ipinfo
+
+```sh
+gbin ipinfo                         # 查看本机活跃网卡 IPv4/IPv6 地址
+gbin ipinfo -a                      # 查看全部网卡（含回环、未启用及链路本地地址）
+gbin ipinfo -p -4                   # 查询公网出口 IPv4 地址
+gbin ipinfo -p -g                   # 查询本机公网出口 IP 及归属地、运营商、ASN
+gbin ipinfo -g 8.8.8.8              # 查询指定公网 IP 的归属地、运营商与 ASN
+gbin ipinfo 192.168.1.10/24         # 解析 IPv4 CIDR 网段、掩码与可用范围
+gbin ipinfo 2001:db8::1/64 --json   # 以 JSON 格式输出子网或地址信息
 ```
 
 ### 别名管理（`gbin alias`）
