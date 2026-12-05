@@ -30,7 +30,9 @@ gbin/
 │   ├── scd.go                  # 智能目录跳转、多段与边界匹配、历史管理与 Tab 补全
 │   ├── scd_test.go             # scd 黑盒单元测试
 │   ├── sdu.go                  # 并发空间分析、硬链接去重、过滤排序与占比可视化
-│   └── sdu_test.go             # sdu 黑盒单元测试
+│   ├── sdu_test.go             # sdu 黑盒单元测试
+│   ├── xrun.go                 # 并发重复与批量列表执行命令（进程组超时清理与耗时统计）
+│   └── xrun_test.go            # xrun 黑盒单元测试
 ├── docs/
 │   └── code-guide.md           # 架构与代码导读
 ├── internal/

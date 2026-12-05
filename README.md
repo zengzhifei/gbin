@@ -55,7 +55,7 @@ gbin uninstall             # 删除受管二进制、软链、补全和启动文
 
 ## 使用方法
 
-支持 `gbin <命令>`（如 `gbin scd`）和直接调用 `<命令>`（如 `scd`、`saferm`、`runcmd`、`sdu`、`httpfs`）两种方式，并自动安装命令行 Tab 补全。
+支持 `gbin <命令>`（如 `gbin scd`）和直接调用 `<命令>`（如 `scd`、`saferm`、`runcmd`、`sdu`、`httpfs`、`xrun`）两种方式，并自动安装命令行 Tab 补全。
 
 ### saferm
 
@@ -108,6 +108,16 @@ gbin httpfs --read-only             # 只读模式，禁用网页上传
 gbin httpfs list                    # 查看运行中的实例（密码默认脱敏）
 gbin httpfs list --show-pass        # 查看运行中的实例与明文账号密码
 gbin httpfs stop                    # 关闭单个实例（多实例可指定端口/PID 或 --all）
+```
+
+### xrun
+
+```sh
+gbin xrun -c 5 -n 20 -i 200ms "curl -sf http://localhost:8080/health"  # 最多 5 并发、每 200ms 派发 1 次共探测 20 次
+gbin xrun -c 4 -n 10 -- echo "任务 {#}"                                # 用 {#} 引用 1..N 任务序号
+cat hosts.txt | gbin xrun -c 8 --tag ssh {} uptime                    # 从管道按行读取并用 --tag 标记输出
+gbin xrun -c 4 -f urls.txt -t 5s curl -fsSL                           # 从文件读取输入（未写 {} 自动追加到末尾）
+gbin xrun -c 4 -f hosts.txt --fail-fast ping -c 1 {}                  # 任一任务失败立即取消剩余任务
 ```
 
 ### 别名管理（`gbin alias`）
