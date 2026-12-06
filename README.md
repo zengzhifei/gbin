@@ -55,7 +55,7 @@ gbin uninstall             # 删除受管二进制、软链、补全和启动文
 
 ## 使用方法
 
-支持 `gbin <命令>`（如 `gbin scd`）和直接调用 `<命令>`（如 `scd`、`saferm`、`runcmd`、`sdu`、`httpfs`、`xrun`、`ipinfo`）两种方式，并自动安装命令行 Tab 补全。
+支持 `gbin <命令>`（如 `gbin scd`）和直接调用 `<命令>`（如 `scd`、`saferm`、`runcmd`、`sdu`、`httpfs`、`xrun`、`ipinfo`、`aiusage`）两种方式，并自动安装命令行 Tab 补全。
 
 ### saferm
 
@@ -130,6 +130,17 @@ gbin ipinfo -p -g                   # 查询本机公网出口 IP（直连+代�
 gbin ipinfo -g 8.8.8.8              # 查询指定公网 IP 的归属地、运营商与 ASN
 gbin ipinfo 192.168.1.10/24         # 解析 IPv4 CIDR 网段、掩码与可用范围
 gbin ipinfo 2001:db8::1/64 --json   # 以 JSON 格式输出子网或地址信息
+```
+
+### aiusage
+
+```sh
+gbin aiusage agy                    # 查看 Antigravity 最近 20 个会话的 Token 与缓存统计
+gbin aiusage agy --by day           # 按天汇总查看每日 Token 消耗与缓存命中率
+gbin aiusage agy --by model -d 7    # 查看近 7 天各模型 Token 分布
+gbin aiusage agy --id d0f87b        # 下钻查看指定会话每一步的缓存波动与子代理明细
+gbin aiusage agy --flat --json      # 拆分展示主会话与子代理并输出 JSON
+gbin aiusage agy --web              # 启动本地实时统计网页仪表盘（默认 127.0.0.1:8910）
 ```
 
 ### 别名管理（`gbin alias`）

@@ -21,6 +21,8 @@ gbin/
 │   ├── ci.yml                  # 多平台测试、vet、fmt、race 与四目标交叉编译
 │   └── release.yml             # v* 标签构建 Release 产物与 SHA-256 校验和
 ├── commands/
+│   ├── aiusage.go              # AI 工具会话 Token 用量与缓存命中率统计（CLI + 本地 Web 仪表盘）
+│   ├── aiusage_test.go         # aiusage 黑盒单元测试
 │   ├── httpfs.go               # 轻量 HTTP 文件服务（目录浏览、上传下载、Basic Auth 与后台实例管理）
 │   ├── httpfs_test.go          # httpfs 黑盒单元测试
 │   ├── ipinfo.go               # 本机网卡 IP 速查、可选公网出口 IP 查询与 CIDR 子网计算
