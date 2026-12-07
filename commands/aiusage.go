@@ -1158,7 +1158,8 @@ func printAiusageSessionDetail(w io.Writer, provider, dataDir string, s aiusageS
 	fmt.Fprintln(w, "逐轮步进明细:")
 	tw := tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
 	fmt.Fprintln(tw, "时间\t归属\t步骤\t模型\t未命中输入\t缓存读取\t输出\t命中率\t工具")
-	for _, st := range s.Steps {
+	for i := len(s.Steps) - 1; i >= 0; i-- {
+		st := s.Steps[i]
 		owner := "主会话"
 		if st.IsSubagent {
 			shortSub := st.SessionID
@@ -1807,7 +1808,7 @@ const aiusageWebHTML = `<!doctype html>
       subCard.style.display = 'none';
     }
 
-    $('drawerStepBody').innerHTML = (s.steps || []).map(st => '<tr>'
+    $('drawerStepBody').innerHTML = [...(s.steps || [])].reverse().map(st => '<tr>'
       + '<td class="muted">' + fmtTime(st.created_at) + '</td>'
       + '<td class="mono">' + (st.is_subagent ? 'sub:' + esc(st.session_id.slice(0, 8)) : '主会话') + '</td>'
       + '<td>' + st.step_index + '</td>'

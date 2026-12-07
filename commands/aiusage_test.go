@@ -296,6 +296,12 @@ func TestAiusageFallbackWithoutDBAndSessionDetail(t *testing.T) {
 	if !strings.Contains(detailOut, "会话详情 (agy): aaa-1111") || !strings.Contains(detailOut, "逐轮步进明细:") {
 		t.Fatalf("unexpected detail output:\n%s", detailOut)
 	}
+	stepsSection := detailOut[strings.Index(detailOut, "逐轮步进明细:"):]
+	claudeIdx := strings.Index(stepsSection, "claude-opus-5-5-medium")
+	geminiIdx := strings.Index(stepsSection, "gemini-4-neon-medium")
+	if claudeIdx < 0 || geminiIdx < 0 || claudeIdx >= geminiIdx {
+		t.Fatalf("expected reverse chronological step order (claude before gemini), got:\n%s", stepsSection)
+	}
 
 	// 不存在的 ID
 	if _, err := runAiusageCmd(t, "agy", "--data-dir", dir, "--id", "nonexistent"); err == nil {
@@ -377,7 +383,7 @@ func TestAiusageWebMode(t *testing.T) {
 	htmlBody, _ := io.ReadAll(htmlResp.Body)
 	_ = htmlResp.Body.Close()
 	htmlStr := string(htmlBody)
-	if htmlResp.StatusCode != http.StatusOK || !strings.Contains(htmlStr, "AI 用量与缓存命中率仪表盘") || !strings.Contains(htmlStr, `class="close-btn"`) || !strings.Contains(htmlStr, `.drawer > * { flex-shrink: 0; }`) {
+	if htmlResp.StatusCode != http.StatusOK || !strings.Contains(htmlStr, "AI 用量与缓存命中率仪表盘") || !strings.Contains(htmlStr, `class="close-btn"`) || !strings.Contains(htmlStr, `.drawer > * { flex-shrink: 0; }`) || !strings.Contains(htmlStr, `[...(s.steps || [])].reverse()`) {
 		t.Fatalf("unexpected / html response: status=%d", htmlResp.StatusCode)
 	}
 
