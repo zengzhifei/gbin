@@ -57,18 +57,23 @@ func buildAiusageFixture(t *testing.T, withDB bool) (string, time.Time) {
 	// 超长内容测试 (>1MB 单行) 确保 bufio.Reader 不会因超长行中断
 	hugeContent := strings.Repeat("x", 1200*1024)
 
+	// 创建已知 MCP 目录以验证带下划线的 Eager MCP 前缀匹配（如 agy-fast_fast）
+	if err := os.MkdirAll(filepath.Join(dir, "mcp", "agy-fast_fast"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
 	// 主会话 aaa-1111
 	writeTranscript(t, dir, "aaa-1111", []string{
 		fmt.Sprintf(`{"step_index":0,"source":"USER","type":"USER_INPUT","created_at":%q,"content":"<USER_REQUEST>实现 token 统计功能</USER_REQUEST><ADDITIONAL_METADATA>internal_time: 2026</ADDITIONAL_METADATA>"}`, tRecent1),
 		`{corrupt json line should be ignored`,
-		fmt.Sprintf(`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"model":"gemini-4-neon-medium","input_tokens":1000,"cache_read_tokens":3000,"output_tokens":500,"content":%q,"tool_calls":[{},{}]}`, tRecent1, hugeContent),
-		fmt.Sprintf(`{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"model":"claude-opus-5-5-medium","input_tokens":500,"cache_read_tokens":1500,"output_tokens":200,"tool_calls":[{}]}`, tRecent2),
+		fmt.Sprintf(`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"model":"gemini-4-neon-medium","input_tokens":1000,"cache_read_tokens":3000,"output_tokens":500,"content":%q,"tool_calls":[{"name":"mcp_agy-fast_fast_batch_search","args":{}},{"name":"read_file","args":{"Path":"\"/Users/dev/.agents/skills/agy-customizations/SKILL.md\""}}]}`, tRecent1, hugeContent),
+		fmt.Sprintf(`{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"model":"claude-opus-5-5-medium","input_tokens":500,"cache_read_tokens":1500,"output_tokens":200,"tool_calls":[{"name":"call_mcp_tool","args":{"ServerName":"\"chrome-mine\"","ToolName":"\"list_pages\""}}]}`, tRecent2),
 	})
 
 	// 子代理 sub-2222 (父会话 aaa-1111)
 	writeTranscript(t, dir, "sub-2222", []string{
 		fmt.Sprintf(`{"step_index":0,"source":"USER","type":"USER_INPUT","created_at":%q,"content":"子任务调研"}`, tSub),
-		fmt.Sprintf(`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"model":"gemini-4-neon-medium","input_tokens":200,"cache_read_tokens":800,"output_tokens":100,"tool_calls":[]}`, tSub),
+		fmt.Sprintf(`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"model":"gemini-4-neon-medium","input_tokens":200,"cache_read_tokens":800,"output_tokens":100,"tool_calls":[{"name":"mcp_agy-fast_fast_apply_edits","args":{}},{"name":"view_file","args":{"AbsolutePath":"/Users/dev/skills/code-review/SKILL.md"}}]}`, tSub),
 	})
 
 	// 跨天历史会话 bbb-3333 (10 天前)
@@ -118,6 +123,11 @@ type testMetrics struct {
 	CacheHitRate  float64 `json:"cache_hit_rate"`
 }
 
+type testNameCount struct {
+	Name  string `json:"name"`
+	Count int    `json:"count"`
+}
+
 type testReport struct {
 	Provider string `json:"provider"`
 	Flat     bool   `json:"flat"`
@@ -128,11 +138,13 @@ type testReport struct {
 		Metrics       testMetrics `json:"metrics"`
 	} `json:"summary"`
 	Sessions []struct {
-		ID            string      `json:"id"`
-		Title         string      `json:"title"`
-		Projects      []string    `json:"projects"`
-		SubagentCount int         `json:"subagent_count"`
-		Metrics       testMetrics `json:"metrics"`
+		ID            string          `json:"id"`
+		Title         string          `json:"title"`
+		Projects      []string        `json:"projects"`
+		SubagentCount int             `json:"subagent_count"`
+		MCPs          []testNameCount `json:"mcps"`
+		Skills        []testNameCount `json:"skills"`
+		Metrics       testMetrics     `json:"metrics"`
 	} `json:"sessions"`
 	Groups []struct {
 		Key          string      `json:"key"`
@@ -216,6 +228,12 @@ func TestAiusageAggregationAndRollup(t *testing.T) {
 		if first.Metrics.UncachedInput != 1700 || first.Metrics.CacheRead != 5300 || first.Metrics.Output != 800 {
 			t.Fatalf("unexpected rolled-up session metrics: %+v", first.Metrics)
 		}
+		if len(first.MCPs) != 2 || first.MCPs[0].Name != "agy-fast_fast" || first.MCPs[0].Count != 2 || first.MCPs[1].Name != "chrome-mine" || first.MCPs[1].Count != 1 {
+			t.Fatalf("unexpected rolled-up MCPs: %+v", first.MCPs)
+		}
+		if len(first.Skills) != 2 || first.Skills[0].Name != "agy-customizations" || first.Skills[0].Count != 1 || first.Skills[1].Name != "code-review" || first.Skills[1].Count != 1 {
+			t.Fatalf("unexpected rolled-up Skills: %+v", first.Skills)
+		}
 	}
 
 	// --flat 平铺模式
@@ -295,6 +313,12 @@ func TestAiusageFallbackWithoutDBAndSessionDetail(t *testing.T) {
 	}
 	if !strings.Contains(detailOut, "会话详情 (agy): aaa-1111") || !strings.Contains(detailOut, "逐轮步进明细:") {
 		t.Fatalf("unexpected detail output:\n%s", detailOut)
+	}
+	if !strings.Contains(detailOut, "MCP: agy-fast_fast(1), chrome-mine(1) | Skill: agy-customizations(1)") {
+		t.Fatalf("expected MCP and Skill summary in detail output, got:\n%s", detailOut)
+	}
+	if !strings.Contains(detailOut, "agy-fast_fast:batch_search(1)") || !strings.Contains(detailOut, "read_file(1)") || !strings.Contains(detailOut, "chrome-mine:list_pages(1)") {
+		t.Fatalf("expected per-step tool labels in detail output, got:\n%s", detailOut)
 	}
 	stepsSection := detailOut[strings.Index(detailOut, "逐轮步进明细:"):]
 	claudeIdx := strings.Index(stepsSection, "claude-opus-5-5-medium")
@@ -383,8 +407,23 @@ func TestAiusageWebMode(t *testing.T) {
 	htmlBody, _ := io.ReadAll(htmlResp.Body)
 	_ = htmlResp.Body.Close()
 	htmlStr := string(htmlBody)
-	if htmlResp.StatusCode != http.StatusOK || !strings.Contains(htmlStr, "AI 用量与缓存命中率仪表盘") || !strings.Contains(htmlStr, `class="close-btn"`) || !strings.Contains(htmlStr, `.drawer > * { flex-shrink: 0; }`) || !strings.Contains(htmlStr, `[...(s.steps || [])].reverse()`) {
+	if htmlResp.StatusCode != http.StatusOK || !strings.Contains(htmlStr, "AI 用量与缓存命中率仪表盘") || !strings.Contains(htmlStr, `class="close-btn"`) || !strings.Contains(htmlStr, `.drawer > * { flex-shrink: 0; }`) || !strings.Contains(htmlStr, `[...(s.steps || [])].reverse()`) || !strings.Contains(htmlStr, `id="drawerUsageCard"`) || !strings.Contains(htmlStr, `.tag-mcp`) || !strings.Contains(htmlStr, `.tag-skill`) || !strings.Contains(htmlStr, `.tag-tool`) || !strings.Contains(htmlStr, `renderStepTools`) {
 		t.Fatalf("unexpected / html response: status=%d", htmlResp.StatusCode)
+	}
+
+	// 验证按 MCP 关键词搜索
+	searchResp, err := client.Get(baseURL + "/api/overview?q=chrome-mine")
+	if err != nil {
+		t.Fatal(err)
+	}
+	searchBody, _ := io.ReadAll(searchResp.Body)
+	_ = searchResp.Body.Close()
+	var searchRep testReport
+	if err := json.Unmarshal(searchBody, &searchRep); err != nil {
+		t.Fatalf("invalid search overview json: %v", err)
+	}
+	if len(searchRep.Sessions) != 1 || searchRep.Sessions[0].ID != "aaa-1111" {
+		t.Fatalf("expected aaa-1111 when searching chrome-mine, got: %+v", searchRep.Sessions)
 	}
 
 	// 验证单会话接口
@@ -394,7 +433,7 @@ func TestAiusageWebMode(t *testing.T) {
 	}
 	sessBody, _ := io.ReadAll(sessResp.Body)
 	_ = sessResp.Body.Close()
-	if sessResp.StatusCode != http.StatusOK || !strings.Contains(string(sessBody), `"id":"aaa-1111"`) {
+	if sessResp.StatusCode != http.StatusOK || !strings.Contains(string(sessBody), `"id":"aaa-1111"`) || !strings.Contains(string(sessBody), `"chrome-mine"`) || !strings.Contains(string(sessBody), `"agy-customizations"`) || !strings.Contains(string(sessBody), `"tools"`) || !strings.Contains(string(sessBody), `"agy-fast_fast:batch_search"`) || !strings.Contains(string(sessBody), `"chrome-mine:list_pages"`) {
 		t.Fatalf("unexpected /api/session/aaa response: status=%d body=%s", sessResp.StatusCode, sessBody)
 	}
 

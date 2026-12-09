@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -60,6 +61,11 @@ type aiusageOptions struct {
 	noOpen  bool
 }
 
+type aiusageNameCount struct {
+	Name  string `json:"name"`
+	Count int    `json:"count"`
+}
+
 type aiusageMetrics struct {
 	Steps         int     `json:"steps"`
 	UncachedInput int64   `json:"uncached_input"`
@@ -71,20 +77,23 @@ type aiusageMetrics struct {
 }
 
 type aiusageStep struct {
-	SessionID     string    `json:"session_id"`
-	IsSubagent    bool      `json:"is_subagent"`
-	StepIndex     int       `json:"step_index"`
-	Type          string    `json:"type"`
-	Status        string    `json:"status"`
-	Model         string    `json:"model"`
-	CreatedAt     time.Time `json:"created_at"`
-	UncachedInput int64     `json:"uncached_input"`
-	CacheRead     int64     `json:"cache_read"`
-	TotalInput    int64     `json:"total_input"`
-	Output        int64     `json:"output"`
-	TotalTokens   int64     `json:"total_tokens"`
-	CacheHitRate  float64   `json:"cache_hit_rate"`
-	ToolCalls     int       `json:"tool_calls"`
+	SessionID     string             `json:"session_id"`
+	IsSubagent    bool               `json:"is_subagent"`
+	StepIndex     int                `json:"step_index"`
+	Type          string             `json:"type"`
+	Status        string             `json:"status"`
+	Model         string             `json:"model"`
+	CreatedAt     time.Time          `json:"created_at"`
+	UncachedInput int64              `json:"uncached_input"`
+	CacheRead     int64              `json:"cache_read"`
+	TotalInput    int64              `json:"total_input"`
+	Output        int64              `json:"output"`
+	TotalTokens   int64              `json:"total_tokens"`
+	CacheHitRate  float64            `json:"cache_hit_rate"`
+	ToolCalls     int                `json:"tool_calls"`
+	Tools         []aiusageNameCount `json:"tools,omitempty"`
+	MCPs          []aiusageNameCount `json:"mcps,omitempty"`
+	Skills        []aiusageNameCount `json:"skills,omitempty"`
 }
 
 type aiusageRawSession struct {
@@ -106,17 +115,19 @@ type aiusageSubagent struct {
 }
 
 type aiusageSession struct {
-	ID            string            `json:"id"`
-	ParentID      string            `json:"parent_id,omitempty"`
-	Title         string            `json:"title"`
-	Projects      []string          `json:"projects,omitempty"`
-	ProjectPaths  []string          `json:"project_paths,omitempty"`
-	LastActivity  time.Time         `json:"last_activity"`
-	Models        []string          `json:"models,omitempty"`
-	SubagentCount int               `json:"subagent_count"`
-	Subagents     []aiusageSubagent `json:"subagents,omitempty"`
-	Metrics       aiusageMetrics    `json:"metrics"`
-	Steps         []aiusageStep     `json:"steps,omitempty"`
+	ID            string             `json:"id"`
+	ParentID      string             `json:"parent_id,omitempty"`
+	Title         string             `json:"title"`
+	Projects      []string           `json:"projects,omitempty"`
+	ProjectPaths  []string           `json:"project_paths,omitempty"`
+	LastActivity  time.Time          `json:"last_activity"`
+	Models        []string           `json:"models,omitempty"`
+	SubagentCount int                `json:"subagent_count"`
+	Subagents     []aiusageSubagent  `json:"subagents,omitempty"`
+	MCPs          []aiusageNameCount `json:"mcps,omitempty"`
+	Skills        []aiusageNameCount `json:"skills,omitempty"`
+	Metrics       aiusageMetrics     `json:"metrics"`
+	Steps         []aiusageStep      `json:"steps,omitempty"`
 }
 
 type aiusageGroup struct {
@@ -357,6 +368,7 @@ func (agyUsageProvider) Load(dataDir string) ([]aiusageRawSession, error) {
 		}
 	}
 
+	knownMCPServers := loadAgyKnownMCPServers(dataDir)
 	brainDir := filepath.Join(dataDir, "brain")
 	entries, err := os.ReadDir(brainDir)
 	if err != nil && !os.IsNotExist(err) {
@@ -369,7 +381,7 @@ func (agyUsageProvider) Load(dataDir string) ([]aiusageRawSession, error) {
 		}
 		convID := entry.Name()
 		transcriptPath := filepath.Join(brainDir, convID, ".system_generated", "logs", "transcript.jsonl")
-		steps, fallbackDesc, lastTS, err := parseAgyTranscript(convID, transcriptPath)
+		steps, fallbackDesc, lastTS, err := parseAgyTranscript(convID, transcriptPath, knownMCPServers)
 		if err != nil {
 			continue
 		}
@@ -503,21 +515,190 @@ func parseAgyWorkspaceURIs(raw string) ([]string, []string) {
 	return projects, paths
 }
 
-type agyTranscriptEntry struct {
-	StepIndex       int               `json:"step_index"`
-	Source          string            `json:"source"`
-	Type            string            `json:"type"`
-	Status          string            `json:"status"`
-	CreatedAt       string            `json:"created_at"`
-	Content         string            `json:"content"`
-	Model           string            `json:"model"`
-	InputTokens     int64             `json:"input_tokens"`
-	CacheReadTokens int64             `json:"cache_read_tokens"`
-	OutputTokens    int64             `json:"output_tokens"`
-	ToolCalls       []json.RawMessage `json:"tool_calls"`
+type agyToolCall struct {
+	Name string          `json:"name"`
+	Args json.RawMessage `json:"args"`
 }
 
-func parseAgyTranscript(convID, path string) ([]aiusageStep, string, time.Time, error) {
+type agyTranscriptEntry struct {
+	StepIndex       int           `json:"step_index"`
+	Source          string        `json:"source"`
+	Type            string        `json:"type"`
+	Status          string        `json:"status"`
+	CreatedAt       string        `json:"created_at"`
+	Content         string        `json:"content"`
+	Model           string        `json:"model"`
+	InputTokens     int64         `json:"input_tokens"`
+	CacheReadTokens int64         `json:"cache_read_tokens"`
+	OutputTokens    int64         `json:"output_tokens"`
+	ToolCalls       []agyToolCall `json:"tool_calls"`
+}
+
+func loadAgyKnownMCPServers(dataDir string) []string {
+	entries, err := os.ReadDir(filepath.Join(dataDir, "mcp"))
+	if err != nil {
+		return nil
+	}
+	var servers []string
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		name := strings.TrimSpace(entry.Name())
+		if name != "" {
+			servers = append(servers, name)
+		}
+	}
+	sort.Slice(servers, func(i, j int) bool {
+		if len(servers[i]) != len(servers[j]) {
+			return len(servers[i]) > len(servers[j])
+		}
+		return servers[i] < servers[j]
+	})
+	return servers
+}
+
+func extractJSONStringField(rawArgs json.RawMessage, keys ...string) string {
+	trimmed := strings.TrimSpace(string(rawArgs))
+	if trimmed == "" || trimmed == "null" {
+		return ""
+	}
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(rawArgs, &m); err != nil {
+		return ""
+	}
+	for _, k := range keys {
+		rawVal, ok := m[k]
+		if !ok {
+			continue
+		}
+		var s string
+		if err := json.Unmarshal(rawVal, &s); err != nil {
+			continue
+		}
+		s = strings.TrimSpace(s)
+		if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+			var unquoted string
+			if err := json.Unmarshal([]byte(s), &unquoted); err == nil {
+				s = strings.TrimSpace(unquoted)
+			}
+		}
+		if s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+func extractAgyMCPServer(tc agyToolCall, knownServers []string) string {
+	switch tc.Name {
+	case "call_mcp_tool", "list_resources", "read_resource":
+		return extractJSONStringField(tc.Args, "ServerName", "serverName", "server_name")
+	}
+	if strings.HasPrefix(tc.Name, "mcp_") {
+		rest := strings.TrimPrefix(tc.Name, "mcp_")
+		for _, srv := range knownServers {
+			if strings.HasPrefix(rest, srv+"_") {
+				return srv
+			}
+		}
+		if idx := strings.IndexByte(rest, '_'); idx > 0 {
+			return rest[:idx]
+		}
+		return rest
+	}
+	return ""
+}
+
+func extractAgyToolLabel(tc agyToolCall, knownServers []string) string {
+	name := strings.TrimSpace(tc.Name)
+	if name == "" {
+		return ""
+	}
+	switch name {
+	case "call_mcp_tool":
+		srv := extractJSONStringField(tc.Args, "ServerName", "serverName", "server_name")
+		tool := extractJSONStringField(tc.Args, "ToolName", "toolName", "tool_name")
+		if srv != "" && tool != "" {
+			return srv + ":" + tool
+		}
+		if srv != "" {
+			return srv + ":call_mcp_tool"
+		}
+		return "call_mcp_tool"
+	case "list_resources", "read_resource":
+		srv := extractJSONStringField(tc.Args, "ServerName", "serverName", "server_name")
+		if srv != "" {
+			return srv + ":" + name
+		}
+		return name
+	}
+	if strings.HasPrefix(name, "mcp_") {
+		rest := strings.TrimPrefix(name, "mcp_")
+		for _, srv := range knownServers {
+			if strings.HasPrefix(rest, srv+"_") {
+				tool := strings.TrimPrefix(rest, srv+"_")
+				if tool != "" {
+					return srv + ":" + tool
+				}
+				return srv
+			}
+		}
+		if idx := strings.IndexByte(rest, '_'); idx > 0 && idx+1 < len(rest) {
+			return rest[:idx] + ":" + rest[idx+1:]
+		}
+		return rest
+	}
+	return name
+}
+
+func extractAgySkillName(tc agyToolCall) string {
+	if tc.Name != "read_file" && tc.Name != "view_file" {
+		return ""
+	}
+	rawPath := extractJSONStringField(tc.Args, "Path", "AbsolutePath", "path")
+	if rawPath == "" {
+		return ""
+	}
+	norm := strings.ReplaceAll(rawPath, "\\", "/")
+	norm = strings.TrimRight(norm, "/")
+	if norm == "" {
+		return ""
+	}
+	if !strings.EqualFold(path.Base(norm), "SKILL.md") {
+		return ""
+	}
+	skillName := path.Base(path.Dir(norm))
+	if skillName == "" || skillName == "." || skillName == "/" {
+		return ""
+	}
+	return skillName
+}
+
+func aggregateNameCounts(counts map[string]int) []aiusageNameCount {
+	if len(counts) == 0 {
+		return nil
+	}
+	out := make([]aiusageNameCount, 0, len(counts))
+	for name, cnt := range counts {
+		if name == "" || cnt <= 0 {
+			continue
+		}
+		out = append(out, aiusageNameCount{Name: name, Count: cnt})
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Count != out[j].Count {
+			return out[i].Count > out[j].Count
+		}
+		return out[i].Name < out[j].Name
+	})
+	return out
+}
+
+func parseAgyTranscript(convID, path string, knownMCPServers []string) ([]aiusageStep, string, time.Time, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, "", time.Time{}, err
@@ -554,6 +735,20 @@ func parseAgyTranscript(convID, path string) ([]aiusageStep, string, time.Time, 
 						modelName = "(checkpoint)"
 					}
 					totalInput := entry.InputTokens + entry.CacheReadTokens
+					toolCounts := make(map[string]int)
+					mcpCounts := make(map[string]int)
+					skillCounts := make(map[string]int)
+					for _, tc := range entry.ToolCalls {
+						if lbl := extractAgyToolLabel(tc, knownMCPServers); lbl != "" {
+							toolCounts[lbl]++
+						}
+						if srv := extractAgyMCPServer(tc, knownMCPServers); srv != "" {
+							mcpCounts[srv]++
+						}
+						if sk := extractAgySkillName(tc); sk != "" {
+							skillCounts[sk]++
+						}
+					}
 					steps = append(steps, aiusageStep{
 						SessionID:     convID,
 						StepIndex:     entry.StepIndex,
@@ -568,6 +763,9 @@ func parseAgyTranscript(convID, path string) ([]aiusageStep, string, time.Time, 
 						TotalTokens:   totalInput + entry.OutputTokens,
 						CacheHitRate:  calcCacheHitRate(entry.CacheReadTokens, totalInput),
 						ToolCalls:     len(entry.ToolCalls),
+						Tools:         aggregateNameCounts(toolCounts),
+						MCPs:          aggregateNameCounts(mcpCounts),
+						Skills:        aggregateNameCounts(skillCounts),
 					})
 				}
 			}
@@ -769,9 +967,17 @@ func collectSessions(rawList []aiusageRawSession, opts aiusageOptions, now time.
 		})
 
 		sessModelSet := make(map[string]struct{})
+		sessMCPCounts := make(map[string]int)
+		sessSkillCounts := make(map[string]int)
 		for _, st := range c.steps {
 			if st.Model != "" {
 				sessModelSet[st.Model] = struct{}{}
+			}
+			for _, m := range st.MCPs {
+				sessMCPCounts[m.Name] += m.Count
+			}
+			for _, sk := range st.Skills {
+				sessSkillCounts[sk.Name] += sk.Count
 			}
 		}
 		models := sortedMapKeys(sessModelSet)
@@ -809,6 +1015,8 @@ func collectSessions(rawList []aiusageRawSession, opts aiusageOptions, now time.
 			Models:        models,
 			SubagentCount: len(subagents),
 			Subagents:     subagents,
+			MCPs:          aggregateNameCounts(sessMCPCounts),
+			Skills:        aggregateNameCounts(sessSkillCounts),
 			Metrics:       calcMetricsFromSteps(c.steps),
 			Steps:         c.steps,
 		})
@@ -1116,6 +1324,27 @@ func printAiusageReport(w io.Writer, report aiusageReport, top int) error {
 	return nil
 }
 
+func formatNameCounts(items []aiusageNameCount) string {
+	if len(items) == 0 {
+		return "-"
+	}
+	parts := make([]string, len(items))
+	for i, it := range items {
+		parts[i] = fmt.Sprintf("%s(%d)", it.Name, it.Count)
+	}
+	return strings.Join(parts, ", ")
+}
+
+func formatStepTools(st aiusageStep) string {
+	if len(st.Tools) > 0 {
+		return truncateOneLine(formatNameCounts(st.Tools), 60)
+	}
+	if st.ToolCalls > 0 {
+		return strconv.Itoa(st.ToolCalls)
+	}
+	return "-"
+}
+
 func printAiusageSessionDetail(w io.Writer, provider, dataDir string, s aiusageSession) error {
 	proj := aiusageUnassignedProject
 	if len(s.Projects) > 0 {
@@ -1124,6 +1353,7 @@ func printAiusageSessionDetail(w io.Writer, provider, dataDir string, s aiusageS
 	fmt.Fprintf(w, "会话详情 (%s): %s\n", provider, s.ID)
 	fmt.Fprintf(w, "标题: %s\n", s.Title)
 	fmt.Fprintf(w, "项目: %s | 模型: %s | 最后活跃: %s\n", proj, strings.Join(s.Models, ", "), formatTimeShort(s.LastActivity))
+	fmt.Fprintf(w, "MCP: %s | Skill: %s\n", formatNameCounts(s.MCPs), formatNameCounts(s.Skills))
 	fmt.Fprintf(w, "汇总: %d 步 | 子代理 %d 个 | 未命中输入 %s | 缓存读取 %s | 输出 %s | 总计 %s | 缓存命中率 %.1f%%\n",
 		s.Metrics.Steps, s.SubagentCount,
 		formatCompactTokens(s.Metrics.UncachedInput), formatCompactTokens(s.Metrics.CacheRead),
@@ -1168,7 +1398,7 @@ func printAiusageSessionDetail(w io.Writer, provider, dataDir string, s aiusageS
 			}
 			owner = "sub:" + shortSub
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%d\t%s\t%s\t%s\t%s\t%.1f%%\t%d\n",
+		fmt.Fprintf(tw, "%s\t%s\t%d\t%s\t%s\t%s\t%s\t%.1f%%\t%s\n",
 			formatTimeShort(st.CreatedAt),
 			owner,
 			st.StepIndex,
@@ -1177,7 +1407,7 @@ func printAiusageSessionDetail(w io.Writer, provider, dataDir string, s aiusageS
 			formatCompactTokens(st.CacheRead),
 			formatCompactTokens(st.Output),
 			st.CacheHitRate,
-			st.ToolCalls,
+			formatStepTools(st),
 		)
 	}
 	return tw.Flush()
@@ -1301,9 +1531,7 @@ func newAiusageWebMux(provider aiusageProvider, dataDir string, defaultOpts aius
 		if search := strings.ToLower(strings.TrimSpace(q.Get("q"))); search != "" {
 			var filtered []aiusageSession
 			for _, s := range report.Sessions {
-				if strings.Contains(strings.ToLower(s.Title), search) ||
-					strings.Contains(strings.ToLower(s.ID), search) ||
-					strings.Contains(strings.ToLower(strings.Join(s.Projects, ",")), search) {
+				if matchAiusageSearch(s, search) {
 					filtered = append(filtered, s)
 				}
 			}
@@ -1355,6 +1583,25 @@ func newAiusageWebMux(provider aiusageProvider, dataDir string, defaultOpts aius
 	})
 
 	return mux
+}
+
+func matchAiusageSearch(s aiusageSession, search string) bool {
+	if strings.Contains(strings.ToLower(s.Title), search) ||
+		strings.Contains(strings.ToLower(s.ID), search) ||
+		strings.Contains(strings.ToLower(strings.Join(s.Projects, ",")), search) {
+		return true
+	}
+	for _, m := range s.MCPs {
+		if strings.Contains(strings.ToLower(m.Name), search) {
+			return true
+		}
+	}
+	for _, sk := range s.Skills {
+		if strings.Contains(strings.ToLower(sk.Name), search) {
+			return true
+		}
+	}
+	return false
 }
 
 func writeWebJSON(w http.ResponseWriter, status int, v any) {
@@ -1441,14 +1688,21 @@ const aiusageWebHTML = `<!doctype html>
   .hit-high { background: rgba(52,211,153,0.16); color: var(--cache); }
   .hit-mid { background: rgba(245,158,11,0.16); color: var(--uncached); }
   .hit-low { background: rgba(248,113,113,0.16); color: var(--danger); }
+  .tags { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+  .tag { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; padding: 1px 6px; border-radius: 999px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; border: 1px solid transparent; }
+  .tag-mcp { background: rgba(96,165,250,0.14); color: var(--accent); border-color: rgba(96,165,250,0.28); }
+  .tag-skill { background: rgba(167,139,250,0.14); color: var(--output); border-color: rgba(167,139,250,0.28); }
+  .tag-tool { background: rgba(148,163,184,0.14); color: var(--text); border-color: rgba(148,163,184,0.28); }
+  .tag-cnt { opacity: 0.78; font-size: 10px; }
   .muted { color: var(--muted); }
+  .nowrap { white-space: nowrap; }
   .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
   .drawer-backdrop {
     position: fixed; inset: 0; background: rgba(3,7,18,0.65); display: none; justify-content: flex-end; z-index: 50;
   }
   .drawer-backdrop.open { display: flex; }
   .drawer {
-    width: min(860px, 95vw); height: 100%; background: var(--panel); border-left: 1px solid var(--border);
+    width: min(1120px, 96vw); height: 100%; background: var(--panel); border-left: 1px solid var(--border);
     padding: 20px 22px; overflow-y: auto; overscroll-behavior: contain; display: flex; flex-direction: column; gap: 16px;
   }
   .drawer > * { flex-shrink: 0; }
@@ -1484,7 +1738,7 @@ const aiusageWebHTML = `<!doctype html>
     </select>
     <select id="modelSelect" title="筛选模型"><option value="">全部模型</option></select>
     <select id="projectSelect" title="筛选项目"><option value="">全部项目</option></select>
-    <input type="text" id="searchInput" placeholder="搜索标题 / ID / 项目..." style="min-width:210px;">
+    <input type="text" id="searchInput" placeholder="搜索标题 / ID / 项目 / MCP / Skill..." style="min-width:230px;">
     <label class="toggle"><input type="checkbox" id="flatCheck"> 拆分展示子代理</label>
     <div class="spacer"></div>
     <label class="toggle"><input type="checkbox" id="autoCheck" checked> 每 5 秒自动刷新</label>
@@ -1560,6 +1814,10 @@ const aiusageWebHTML = `<!doctype html>
       </div>
       <button type="button" id="closeDrawerBtn" class="close-btn" aria-label="关闭" title="关闭">×</button>
     </div>
+    <div class="card" id="drawerUsageCard" style="display:none">
+      <div class="card-title"><span>实际调用的 MCP 与 Skill</span></div>
+      <div id="drawerUsageTags" class="tags"></div>
+    </div>
     <div class="card">
       <div class="card-title"><span>逐轮缓存命中率与输入构成</span></div>
       <div id="drawerChart"></div>
@@ -1577,7 +1835,7 @@ const aiusageWebHTML = `<!doctype html>
       <div class="card-title"><span>逐轮步进记录</span></div>
       <div class="table-wrap">
         <table>
-          <thead><tr><th>时间</th><th>归属</th><th>步骤</th><th>模型</th><th class="num">未命中</th><th class="num">缓存读</th><th class="num">输出</th><th class="num">命中率</th><th class="num">工具</th></tr></thead>
+          <thead><tr><th>时间</th><th>归属</th><th>步骤</th><th>模型</th><th class="num">未命中</th><th class="num">缓存读</th><th class="num">输出</th><th class="num">命中率</th><th>工具</th></tr></thead>
           <tbody id="drawerStepBody"></tbody>
         </table>
       </div>
@@ -1611,6 +1869,36 @@ const aiusageWebHTML = `<!doctype html>
   }
   function esc(s) {
     return String(s || '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  }
+  function renderUsageTags(mcps, skills, maxPerKind) {
+    const buildKind = (items, cls, prefix) => {
+      if (!items || !items.length) return '';
+      const limit = maxPerKind > 0 ? maxPerKind : items.length;
+      const visible = items.slice(0, limit);
+      let html = visible.map(it => '<span class="tag ' + cls + '">' + prefix + ': ' + esc(it.name) + ' <span class="tag-cnt">×' + it.count + '</span></span>').join('');
+      if (items.length > limit) {
+        html += '<span class="tag ' + cls + '">+' + (items.length - limit) + '</span>';
+      }
+      return html;
+    };
+    return buildKind(mcps, 'tag-mcp', 'MCP') + buildKind(skills, 'tag-skill', 'Skill');
+  }
+  function renderStepTools(st) {
+    const tools = st.tools || [];
+    const skills = st.skills || [];
+    if (!tools.length && !skills.length) {
+      return st.tool_calls > 0 ? '<span class="muted">' + st.tool_calls + '</span>' : '<span class="muted">-</span>';
+    }
+    const toolHtml = tools.map(it => {
+      const cls = it.name.includes(':') ? 'tag-mcp' : 'tag-tool';
+      const cnt = it.count > 1 ? ' <span class="tag-cnt">×' + it.count + '</span>' : '';
+      return '<span class="tag ' + cls + '" title="' + esc(it.name) + ' ×' + it.count + '">' + esc(it.name) + cnt + '</span>';
+    }).join('');
+    const skillHtml = skills.map(it => {
+      const cnt = it.count > 1 ? ' <span class="tag-cnt">×' + it.count + '</span>' : '';
+      return '<span class="tag tag-skill" title="Skill: ' + esc(it.name) + ' ×' + it.count + '">Skill: ' + esc(it.name) + cnt + '</span>';
+    }).join('');
+    return '<div class="tags" style="margin-top:0">' + toolHtml + skillHtml + '</div>';
   }
 
   function buildParams() {
@@ -1757,9 +2045,11 @@ const aiusageWebHTML = `<!doctype html>
     body.innerHTML = sorted.map(s => {
       const proj = (s.projects && s.projects.length) ? s.projects.join(', ') : '-';
       const subBadge = s.subagent_count > 0 ? ' <span class="badge">+' + s.subagent_count + '子代理</span>' : '';
+      const usageTags = renderUsageTags(s.mcps, s.skills, 3);
+      const usageLine = usageTags ? '<div class="tags">' + usageTags + '</div>' : '';
       return '<tr class="row-click" data-id="' + esc(s.id) + '">'
         + '<td class="mono">' + esc(s.id.slice(0, 8)) + '</td>'
-        + '<td>' + esc(s.title) + subBadge + '</td>'
+        + '<td>' + esc(s.title) + subBadge + usageLine + '</td>'
         + '<td class="muted">' + esc(proj) + '</td>'
         + '<td class="num muted">' + fmtTime(s.last_activity) + '</td>'
         + '<td class="num">' + s.metrics.steps + '</td>'
@@ -1792,6 +2082,16 @@ const aiusageWebHTML = `<!doctype html>
     $('drawerTitle').textContent = s.title;
     $('drawerMeta').textContent = s.id + ' | 项目: ' + projText + ' | 模型: ' + (s.models || []).join(', ') + ' | 总计 ' + fmtExact(s.metrics.total_tokens) + ' | 命中率 ' + s.metrics.cache_hit_rate.toFixed(1) + '%';
 
+    const usageCard = $('drawerUsageCard');
+    const drawerTags = renderUsageTags(s.mcps, s.skills, 0);
+    if (drawerTags) {
+      usageCard.style.display = 'block';
+      $('drawerUsageTags').innerHTML = drawerTags;
+    } else {
+      usageCard.style.display = 'none';
+      $('drawerUsageTags').innerHTML = '';
+    }
+
     renderDrawerChart(s.steps || []);
     const subCard = $('drawerSubagentCard');
     if (s.subagents && s.subagents.length) {
@@ -1809,15 +2109,15 @@ const aiusageWebHTML = `<!doctype html>
     }
 
     $('drawerStepBody').innerHTML = [...(s.steps || [])].reverse().map(st => '<tr>'
-      + '<td class="muted">' + fmtTime(st.created_at) + '</td>'
-      + '<td class="mono">' + (st.is_subagent ? 'sub:' + esc(st.session_id.slice(0, 8)) : '主会话') + '</td>'
-      + '<td>' + st.step_index + '</td>'
-      + '<td class="mono">' + esc(st.model) + '</td>'
+      + '<td class="muted nowrap">' + fmtTime(st.created_at) + '</td>'
+      + '<td class="mono nowrap">' + (st.is_subagent ? 'sub:' + esc(st.session_id.slice(0, 8)) : '主会话') + '</td>'
+      + '<td class="nowrap">' + st.step_index + '</td>'
+      + '<td class="mono nowrap">' + esc(st.model) + '</td>'
       + '<td class="num" style="color:var(--uncached)">' + fmtExact(st.uncached_input) + '</td>'
       + '<td class="num" style="color:var(--cache)">' + fmtExact(st.cache_read) + '</td>'
       + '<td class="num" style="color:var(--output)">' + fmtExact(st.output) + '</td>'
       + '<td class="num"><span class="hit-pill ' + hitClass(st.cache_hit_rate) + '">' + st.cache_hit_rate.toFixed(1) + '%</span></td>'
-      + '<td class="num">' + st.tool_calls + '</td>'
+      + '<td>' + renderStepTools(st) + '</td>'
       + '</tr>').join('');
     $('drawerBackdrop').classList.add('open');
     document.body.style.overflow = 'hidden';
