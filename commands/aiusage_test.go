@@ -343,6 +343,7 @@ func TestAiusageFallbackWithoutDBAndSessionDetail(t *testing.T) {
 }
 
 func TestAiusageWebMode(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	dir, _ := buildAiusageFixture(t, false)
 
 	// 查找可用端口避免冲突
@@ -449,5 +450,121 @@ func TestAiusageWebMode(t *testing.T) {
 
 	if !regexp.MustCompile(`http://127\.0\.0\.1:\d+`).MatchString(out.String()) {
 		t.Fatalf("expected startup URL in output, got:\n%s", out.String())
+	}
+}
+
+func TestAiusageDaemonFlagValidation(t *testing.T) {
+	cases := [][]string{
+		{"agy", "--daemon", "--status"},
+		{"agy", "--daemon", "--stop"},
+		{"agy", "--status", "--stop"},
+		{"agy", "--status", "--web"},
+		{"agy", "--stop", "--web"},
+		{"agy", "--status", "--json"},
+		{"agy", "--stop", "--id", "aaa"},
+		{"agy", "--daemon", "--json"},
+		{"agy", "--daemon", "--id", "aaa"},
+	}
+	for _, args := range cases {
+		var out bytes.Buffer
+		cmd := commands.NewAiusage()
+		cmd.SetOut(&out)
+		cmd.SetErr(&out)
+		cmd.SilenceUsage = true
+		cmd.SilenceErrors = true
+		cmd.SetArgs(args)
+		if err := cmd.Execute(); err == nil {
+			t.Fatalf("expected validation error for args %v, got nil", args)
+		}
+	}
+}
+
+func TestAiusageDaemonStatusIdempotentAndStop(t *testing.T) {
+	binPath := buildTestGbin(t)
+	home := t.TempDir()
+	dataDir, _ := buildAiusageFixture(t, false)
+
+	t.Cleanup(func() {
+		_, _ = runGbinCmd(t, binPath, home, "aiusage", "agy", "--stop")
+	})
+
+	// 未启动时 --status / --stop 应正常提示未在运行
+	statusBefore, err := runGbinCmd(t, binPath, home, "aiusage", "agy", "--status")
+	if err != nil || !strings.Contains(statusBefore, "未在运行") {
+		t.Fatalf("unexpected status before start: err=%v out=%s", err, statusBefore)
+	}
+	stopBefore, err := runGbinCmd(t, binPath, home, "aiusage", "agy", "--stop")
+	if err != nil || !strings.Contains(stopBefore, "未在运行") {
+		t.Fatalf("unexpected stop before start: err=%v out=%s", err, stopBefore)
+	}
+
+	// 启动后台仪表盘（--daemon 自动隐含 --web）
+	startOut, err := runGbinCmd(t, binPath, home,
+		"aiusage", "agy", "--daemon", "--no-open",
+		"--host", "127.0.0.1", "--port", "0", "--data-dir", dataDir,
+	)
+	if err != nil {
+		t.Fatalf("daemon start failed: %v\n%s", err, startOut)
+	}
+	pidMatch := pidPattern.FindStringSubmatch(startOut)
+	portMatch := portPattern.FindStringSubmatch(startOut)
+	if pidMatch == nil || portMatch == nil {
+		t.Fatalf("unexpected daemon start output:\n%s", startOut)
+	}
+	pid := pidMatch[1]
+	baseURL := "http://127.0.0.1:" + portMatch[1]
+	if !strings.Contains(startOut, filepath.Join(home, ".gbin", "state", "daemons", "aiusage", "aiusage-agy.log")) {
+		t.Fatalf("expected log path in output:\n%s", startOut)
+	}
+
+	// 验证后台 Web API 可访问
+	client := &http.Client{Timeout: 2 * time.Second}
+	resp, err := client.Get(baseURL + "/api/overview")
+	if err != nil {
+		t.Fatalf("GET /api/overview failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 from daemon /api/overview, got %d", resp.StatusCode)
+	}
+
+	// 验证 --status
+	statusOut, err := runGbinCmd(t, binPath, home, "aiusage", "agy", "--status")
+	if err != nil {
+		t.Fatalf("status failed: %v\n%s", err, statusOut)
+	}
+	for _, want := range []string{"运行中", "后台", "PID: " + pid, baseURL, dataDir} {
+		if !strings.Contains(statusOut, want) {
+			t.Fatalf("expected status output to contain %q, got:\n%s", want, statusOut)
+		}
+	}
+
+	// 再次执行 --daemon：幂等复用同一实例，显式不同端口时给出提示
+	reuseOut, err := runGbinCmd(t, binPath, home, "aiusage", "agy", "--daemon", "--no-open", "--port", "9999")
+	if err != nil {
+		t.Fatalf("idempotent daemon failed: %v\n%s", err, reuseOut)
+	}
+	for _, want := range []string{"已在运行", "PID: " + pid, baseURL, "--port=9999", "--stop"} {
+		if !strings.Contains(reuseOut, want) {
+			t.Fatalf("expected reuse output to contain %q, got:\n%s", want, reuseOut)
+		}
+	}
+
+	// 优雅停止
+	stopOut, err := runGbinCmd(t, binPath, home, "aiusage", "agy", "--stop")
+	if err != nil {
+		t.Fatalf("stop failed: %v\n%s", err, stopOut)
+	}
+	if !strings.Contains(stopOut, "已停止") || !strings.Contains(stopOut, pid) {
+		t.Fatalf("unexpected stop output:\n%s", stopOut)
+	}
+
+	if _, err := client.Get(baseURL + "/api/overview"); err == nil {
+		t.Fatalf("expected stopped daemon to refuse connections")
+	}
+
+	statusAfter, err := runGbinCmd(t, binPath, home, "aiusage", "agy", "--status")
+	if err != nil || !strings.Contains(statusAfter, "未在运行") {
+		t.Fatalf("expected not running after stop, err=%v out:\n%s", err, statusAfter)
 	}
 }

@@ -6,7 +6,6 @@ import (
 	"crypto/md5"
 	"crypto/subtle"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"html/template"
@@ -15,7 +14,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"os/signal"
 	"path"
 	"path/filepath"
@@ -29,8 +27,7 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/zengzhifei/gbin/internal/config"
-	"github.com/zengzhifei/gbin/internal/fsutil"
+	"github.com/zengzhifei/gbin/internal/daemon"
 	"github.com/zengzhifei/gbin/internal/registry"
 )
 
@@ -38,24 +35,26 @@ func init() {
 	registry.Register(registry.Spec{New: NewHttpfs})
 }
 
-const (
-	envHttpfsDaemonChild = "GBIN_HTTPFS_DAEMON_CHILD"
-	envHttpfsPass        = "GBIN_HTTPFS_PASS"
-	envHttpfsReadyFile   = "GBIN_HTTPFS_READY_FILE"
-	envHttpfsLogFile     = "GBIN_HTTPFS_LOG_FILE"
-)
+const envHttpfsPass = "GBIN_HTTPFS_PASS"
+
+var httpfsDaemonEnv = daemon.EnvKeys{
+	Prefix:      "GBIN_HTTPFS_",
+	DaemonChild: "GBIN_HTTPFS_DAEMON_CHILD",
+	ReadyFile:   "GBIN_HTTPFS_READY_FILE",
+	LogFile:     "GBIN_HTTPFS_LOG_FILE",
+}
 
 // NewHttpfs 定义轻量 HTTP 文件服务命令 httpfs，支持目录浏览、文件上传下载、Basic Auth 与后台实例管理。
 func NewHttpfs() *cobra.Command {
 	var (
-		dirFlag  string
-		port     int
-		host     string
-		user     string
-		pass     string
-		readOnly bool
-		noMD5    bool
-		daemon   bool
+		dirFlag   string
+		port      int
+		host      string
+		user      string
+		pass      string
+		readOnly  bool
+		noMD5     bool
+		runDaemon bool
 	)
 
 	cmd := &cobra.Command{
@@ -69,7 +68,7 @@ func NewHttpfs() *cobra.Command {
 			"  gbin httpfs stop                       # 关闭运行中的 httpfs 实例",
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(c *cobra.Command, args []string) error {
-			daemonChild := os.Getenv(envHttpfsDaemonChild) == "1"
+			daemonChild := daemon.IsChild(httpfsDaemonEnv)
 			if daemonChild && user != "" && pass == "" {
 				pass = os.Getenv(envHttpfsPass)
 			}
@@ -103,7 +102,7 @@ func NewHttpfs() *cobra.Command {
 				return fmt.Errorf("目标路径不是目录: %s", rootAbs)
 			}
 
-			if daemon && !daemonChild {
+			if runDaemon && !daemonChild {
 				return startHttpfsDaemon(c.OutOrStdout(), httpfsLaunchOpts{
 					rootAbs:  rootAbs,
 					port:     port,
@@ -129,16 +128,23 @@ func NewHttpfs() *cobra.Command {
 				actualPort = tcpAddr.Port
 			}
 
+			displayHost := listenHost
+			if displayHost == "0.0.0.0" || displayHost == "::" {
+				displayHost = "127.0.0.1"
+			}
 			inst := httpfsInstance{
+				Service:   "httpfs",
 				PID:       os.Getpid(),
 				Host:      listenHost,
 				Port:      actualPort,
+				URL:       "http://" + net.JoinHostPort(displayHost, strconv.Itoa(actualPort)),
+				Detail:    rootAbs,
 				Dir:       rootAbs,
 				AuthUser:  user,
 				AuthPass:  pass,
 				ReadOnly:  readOnly,
 				Daemon:    daemonChild,
-				LogFile:   os.Getenv(envHttpfsLogFile),
+				LogFile:   daemon.LogFile(httpfsDaemonEnv),
 				StartedAt: time.Now(),
 			}
 			if err := saveHttpfsInstance(inst); err != nil {
@@ -147,11 +153,7 @@ func NewHttpfs() *cobra.Command {
 			}
 			defer func() { _ = removeHttpfsInstance(inst.PID) }()
 
-			if readyFile := os.Getenv(envHttpfsReadyFile); daemonChild && readyFile != "" {
-				if data, err := json.Marshal(inst); err == nil {
-					_ = fsutil.Write(readyFile, data, 0600)
-				}
-			}
+			_ = daemon.SignalReady(httpfsDaemonEnv, inst)
 
 			var outMu sync.Mutex
 			out := c.OutOrStdout()
@@ -215,7 +217,7 @@ func NewHttpfs() *cobra.Command {
 	cmd.Flags().StringVar(&pass, "pass", "", "Basic Auth 密码（需与 --user 成对使用）")
 	cmd.Flags().BoolVar(&readOnly, "read-only", false, "只读模式，禁用文件上传")
 	cmd.Flags().BoolVar(&noMD5, "no-md5", false, "目录列表不计算文件 MD5")
-	cmd.Flags().BoolVarP(&daemon, "daemon", "d", false, "后台运行服务，日志写入 ~/.gbin/state/httpfs/")
+	cmd.Flags().BoolVarP(&runDaemon, "daemon", "d", false, "后台运行服务，日志写入 ~/.gbin/state/daemons/httpfs/")
 
 	cmd.AddCommand(newHttpfsListCmd(), newHttpfsStopCmd())
 
@@ -233,9 +235,12 @@ type httpfsLaunchOpts struct {
 }
 
 type httpfsInstance struct {
+	Service   string    `json:"service,omitempty"`
 	PID       int       `json:"pid"`
 	Host      string    `json:"host"`
 	Port      int       `json:"port"`
+	URL       string    `json:"url,omitempty"`
+	Detail    string    `json:"detail,omitempty"`
 	Dir       string    `json:"dir"`
 	AuthUser  string    `json:"auth_user,omitempty"`
 	AuthPass  string    `json:"auth_pass,omitempty"`
@@ -246,15 +251,11 @@ type httpfsInstance struct {
 }
 
 func httpfsStateDir() (string, error) {
-	home, err := config.Home()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(home, "state", "httpfs"), nil
+	return daemon.StateDir("httpfs")
 }
 
-func httpfsInstancePath(stateDir string, pid int) string {
-	return filepath.Join(stateDir, fmt.Sprintf("pid-%d.json", pid))
+func httpfsInstanceFilename(pid int) string {
+	return fmt.Sprintf("pid-%d.json", pid)
 }
 
 func saveHttpfsInstance(inst httpfsInstance) error {
@@ -262,14 +263,7 @@ func saveHttpfsInstance(inst httpfsInstance) error {
 	if err != nil {
 		return err
 	}
-	data, err := json.MarshalIndent(inst, "", "  ")
-	if err != nil {
-		return err
-	}
-	lockPath := filepath.Join(stateDir, ".lock")
-	return fsutil.WithLock(lockPath, func() error {
-		return fsutil.Write(httpfsInstancePath(stateDir, inst.PID), data, 0600)
-	})
+	return daemon.SaveState(stateDir, httpfsInstanceFilename(inst.PID), inst)
 }
 
 func removeHttpfsInstance(pid int) error {
@@ -277,14 +271,7 @@ func removeHttpfsInstance(pid int) error {
 	if err != nil {
 		return err
 	}
-	lockPath := filepath.Join(stateDir, ".lock")
-	return fsutil.WithLock(lockPath, func() error {
-		err := os.Remove(httpfsInstancePath(stateDir, pid))
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return err
-	})
+	return daemon.RemoveState(stateDir, httpfsInstanceFilename(pid))
 }
 
 func loadAliveHttpfsInstances() ([]httpfsInstance, error) {
@@ -292,41 +279,8 @@ func loadAliveHttpfsInstances() ([]httpfsInstance, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, err := os.Stat(stateDir); os.IsNotExist(err) {
-		return nil, nil
-	}
-
-	var instances []httpfsInstance
-	lockPath := filepath.Join(stateDir, ".lock")
-	err = fsutil.WithLock(lockPath, func() error {
-		entries, err := os.ReadDir(stateDir)
-		if err != nil {
-			if os.IsNotExist(err) {
-				return nil
-			}
-			return err
-		}
-		for _, entry := range entries {
-			if entry.IsDir() {
-				continue
-			}
-			name := entry.Name()
-			if !strings.HasPrefix(name, "pid-") || !strings.HasSuffix(name, ".json") {
-				continue
-			}
-			fullPath := filepath.Join(stateDir, name)
-			data, err := os.ReadFile(fullPath)
-			if err != nil {
-				continue
-			}
-			var inst httpfsInstance
-			if err := json.Unmarshal(data, &inst); err != nil || !isProcessAlive(inst.PID) {
-				_ = os.Remove(fullPath)
-				continue
-			}
-			instances = append(instances, inst)
-		}
-		return nil
+	instances, err := daemon.LoadStates(stateDir, "pid-", ".json", func(inst httpfsInstance) int {
+		return inst.PID
 	})
 	if err != nil {
 		return nil, err
@@ -341,50 +295,16 @@ func loadAliveHttpfsInstances() ([]httpfsInstance, error) {
 	return instances, nil
 }
 
-func isProcessAlive(pid int) bool {
-	if pid <= 0 {
-		return false
-	}
-	err := syscall.Kill(pid, 0)
-	return err == nil || errors.Is(err, syscall.EPERM)
-}
-
 func startHttpfsDaemon(out io.Writer, opts httpfsLaunchOpts) error {
-	exePath, err := os.Executable()
-	if err != nil {
-		return fmt.Errorf("定位可执行文件失败: %w", err)
-	}
-	if realPath, err := filepath.EvalSymlinks(exePath); err == nil {
-		exePath = realPath
-	}
-
 	stateDir, err := httpfsStateDir()
 	if err != nil {
 		return fmt.Errorf("定位状态目录失败: %w", err)
-	}
-	if err := os.MkdirAll(stateDir, 0700); err != nil {
-		return fmt.Errorf("创建状态目录失败: %w", err)
 	}
 
 	logName := fmt.Sprintf("httpfs-%d.log", time.Now().UnixNano())
 	if opts.port > 0 {
 		logName = fmt.Sprintf("httpfs-%d.log", opts.port)
 	}
-	logPath := filepath.Join(stateDir, logName)
-	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
-	if err != nil {
-		return fmt.Errorf("打开日志文件失败: %w", err)
-	}
-
-	readyTmp, err := os.CreateTemp(stateDir, ".ready-*")
-	if err != nil {
-		_ = logFile.Close()
-		return fmt.Errorf("创建就绪信号文件失败: %w", err)
-	}
-	readyPath := readyTmp.Name()
-	_ = readyTmp.Close()
-	_ = os.Remove(readyPath)
-	defer os.Remove(readyPath)
 
 	childArgs := []string{"httpfs", "--dir", opts.rootAbs, "--port", strconv.Itoa(opts.port)}
 	if opts.host != "" {
@@ -400,80 +320,25 @@ func startHttpfsDaemon(out io.Writer, opts httpfsLaunchOpts) error {
 		childArgs = append(childArgs, "--no-md5")
 	}
 
-	var childEnv []string
-	for _, kv := range os.Environ() {
-		if strings.HasPrefix(kv, "GBIN_HTTPFS_") {
-			continue
-		}
-		childEnv = append(childEnv, kv)
-	}
-	childEnv = append(childEnv,
-		envHttpfsDaemonChild+"=1",
-		envHttpfsReadyFile+"="+readyPath,
-		envHttpfsLogFile+"="+logPath,
-	)
+	var extraEnv map[string]string
 	if opts.pass != "" {
-		childEnv = append(childEnv, envHttpfsPass+"="+opts.pass)
+		extraEnv = map[string]string{envHttpfsPass: opts.pass}
 	}
 
-	child := exec.Command(exePath, childArgs...)
-	child.Stdout = logFile
-	child.Stderr = logFile
-	child.Env = childEnv
-	child.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-
-	if err := child.Start(); err != nil {
-		_ = logFile.Close()
-		return fmt.Errorf("启动后台进程失败: %w", err)
+	inst, err := daemon.Launch(daemon.LaunchOptions{
+		StateDir: stateDir,
+		LogName:  logName,
+		Args:     childArgs,
+		EnvKeys:  httpfsDaemonEnv,
+		ExtraEnv: extraEnv,
+	}, func(inst httpfsInstance) bool {
+		return inst.Port > 0
+	})
+	if err != nil {
+		return err
 	}
-	_ = logFile.Close()
-
-	waitCh := make(chan error, 1)
-	go func() {
-		waitCh <- child.Wait()
-	}()
-
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if inst, ok := readReadyInstance(readyPath); ok {
-			printHttpfsDaemonBanner(out, inst, opts.host)
-			return nil
-		}
-		select {
-		case err := <-waitCh:
-			if inst, ok := readReadyInstance(readyPath); ok {
-				printHttpfsDaemonBanner(out, inst, opts.host)
-				return nil
-			}
-			return formatDaemonStartError(err, logPath)
-		case <-time.After(20 * time.Millisecond):
-		}
-	}
-
-	_ = child.Process.Kill()
-	<-waitCh
-	return formatDaemonStartError(errors.New("等待后台服务就绪超时"), logPath)
-}
-
-func readReadyInstance(readyPath string) (httpfsInstance, bool) {
-	data, err := os.ReadFile(readyPath)
-	if err != nil || len(data) == 0 {
-		return httpfsInstance{}, false
-	}
-	var inst httpfsInstance
-	if err := json.Unmarshal(data, &inst); err != nil || inst.Port <= 0 {
-		return httpfsInstance{}, false
-	}
-	return inst, true
-}
-
-func formatDaemonStartError(err error, logPath string) error {
-	logData, readErr := os.ReadFile(logPath)
-	detail := strings.TrimSpace(string(logData))
-	if readErr == nil && detail != "" {
-		return fmt.Errorf("后台启动失败 (%v): %s", err, detail)
-	}
-	return fmt.Errorf("后台启动失败: %w", err)
+	printHttpfsDaemonBanner(out, inst, opts.host)
+	return nil
 }
 
 func printHttpfsDaemonBanner(out io.Writer, inst httpfsInstance, rawHost string) {
@@ -624,7 +489,7 @@ func newHttpfsStopCmd() *cobra.Command {
 			}
 
 			for _, inst := range targets {
-				if err := stopHttpfsProcess(inst.PID); err != nil {
+				if err := daemon.Stop(inst.PID, 3*time.Second); err != nil {
 					return fmt.Errorf("停止实例失败 (PID %d, 端口 %d): %w", inst.PID, inst.Port, err)
 				}
 				_ = removeHttpfsInstance(inst.PID)
@@ -635,33 +500,6 @@ func newHttpfsStopCmd() *cobra.Command {
 	}
 	cmd.Flags().BoolVar(&stopAll, "all", false, "停止全部运行中的 httpfs 实例")
 	return cmd
-}
-
-func stopHttpfsProcess(pid int) error {
-	if err := syscall.Kill(pid, syscall.SIGTERM); err != nil {
-		if errors.Is(err, syscall.ESRCH) {
-			return nil
-		}
-		return err
-	}
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if !isProcessAlive(pid) {
-			return nil
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
-		return err
-	}
-	killDeadline := time.Now().Add(1 * time.Second)
-	for time.Now().Before(killDeadline) {
-		if !isProcessAlive(pid) {
-			return nil
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	return fmt.Errorf("进程 %d 未在超时内退出", pid)
 }
 
 type httpfsConfig struct {

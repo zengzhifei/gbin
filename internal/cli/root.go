@@ -83,6 +83,7 @@ func newRoot(version string) (*cobra.Command, error) {
 		Uninstall(home),
 		Update(home, version),
 		Config(business),
+		Ps(home),
 	}
 	for _, cmd := range manage {
 		cmd.GroupID = groupManage
@@ -101,6 +102,7 @@ func businessCommands(root *cobra.Command) []*cobra.Command {
 		"update":    true,
 		"config":    true,
 		"alias":     true,
+		"ps":        true,
 	}
 	var out []*cobra.Command
 	for _, cmd := range root.Commands() {

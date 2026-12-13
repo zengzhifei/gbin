@@ -141,6 +141,18 @@ gbin aiusage agy --by model -d 7    # 查看近 7 天各模型 Token 分布
 gbin aiusage agy --id d0f87b        # 下钻查看指定会话每一步的缓存波动、子代理及 MCP/Skill 明细
 gbin aiusage agy --flat --json      # 拆分展示主会话与子代理并输出 JSON
 gbin aiusage agy --web              # 启动本地实时统计网页仪表盘（默认 127.0.0.1:8910）
+gbin aiusage agy --daemon           # 后台启动本地实时统计网页仪表盘（自动启用 --web）
+gbin aiusage agy --status           # 查看后台仪表盘运行状态
+gbin aiusage agy --stop             # 停止后台运行的仪表盘
+```
+
+### 服务总览（`gbin ps`）
+
+```sh
+gbin ps                             # 查看所有运行中的 gbin 服务（含前台与后台）
+gbin ps --json                      # 以 JSON 格式输出运行中的服务列表
+gbin ps --stop 12345                # 按 PID 停止指定 gbin 服务
+gbin ps --stop-all                  # 停止全部运行中的 gbin 服务
 ```
 
 ### 别名管理（`gbin alias`）

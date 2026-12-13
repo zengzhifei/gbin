@@ -436,7 +436,7 @@ func TestHttpfsDaemonListShowPassAndStop(t *testing.T) {
 	pid := pidMatch[1]
 	port := portMatch[1]
 	baseURL := "http://127.0.0.1:" + port
-	if !strings.Contains(startOut, filepath.Join(home, ".gbin", "state", "httpfs")) {
+	if !strings.Contains(startOut, filepath.Join(home, ".gbin", "state", "daemons", "httpfs")) {
 		t.Fatalf("expected log path in output:\n%s", startOut)
 	}
 

@@ -2,13 +2,14 @@
 
 `commands/` 目录下只放置用户级业务命令文件及其同目录黑盒测试（`package commands_test`），每个命令在 `init()` 中向 `internal/registry` 注册构造函数与可选配置示例（`ConfigDoc`）。新增命令无需修改框架代码。
 
-## 六个内部包
+## 七个内部包
 
 | 目录 | 职责 |
 |---|---|
-| `internal/cli` | 命令树组装与框架管理子命令（`root`、`alias`、`config`、`install`、`uninstall`、`update`） |
+| `internal/cli` | 命令树组装与框架管理子命令（`root`、`alias`、`config`、`install`、`ps`、`uninstall`、`update`） |
 | `internal/installer` | 安装清单、三套 Shell 适配器生成、别名存储与循环校验 |
 | `internal/config` | 通用按节 `yaml.v3` 用户配置读写（`LoadRaw` / `LoadSection` / `SaveSection` / `FormatYAML`）与路径定位 |
+| `internal/daemon` | 轻量后台进程拉起（`Setsid` + 就绪握手）、存活校验、优雅停止与 `~/.gbin/state/daemons/` 状态管理 |
 | `internal/executil` | 进程退出码运行时、父 Shell 切目录协议、外部命令与原生 TTY 管道执行 |
 | `internal/fsutil` | 原子临时写入、`flock` 系统锁与跨卷移动判定 |
 | `internal/registry` | 用户级业务命令自注册表与配置说明收集（`Register` / `All` / `ConfigDocs`） |
@@ -21,7 +22,7 @@ gbin/
 │   ├── ci.yml                  # 多平台测试、vet、fmt、race 与四目标交叉编译
 │   └── release.yml             # v* 标签构建 Release 产物与 SHA-256 校验和
 ├── commands/
-│   ├── aiusage.go              # AI 工具会话 Token 用量与缓存命中率统计（CLI + 本地 Web 仪表盘）
+│   ├── aiusage.go              # AI 工具会话 Token 用量与缓存命中率统计（CLI + 本地/后台 Web 仪表盘）
 │   ├── aiusage_test.go         # aiusage 黑盒单元测试
 │   ├── httpfs.go               # 轻量 HTTP 文件服务（目录浏览、上传下载、Basic Auth 与后台实例管理）
 │   ├── httpfs_test.go          # httpfs 黑盒单元测试
@@ -46,6 +47,8 @@ gbin/
 │   │   ├── config.go           # gbin config edit [命令名] 分节编辑校验与 path / show / example
 │   │   ├── config_test.go      # config edit 分节编辑校验与 show / example 测试
 │   │   ├── install.go          # gbin install 入口
+│   │   ├── ps.go               # gbin ps 运行中服务汇总查看与按 PID/全部停止
+│   │   ├── ps_test.go          # gbin ps 列表、JSON 输出、按 PID/全部停止与误杀防护测试
 │   │   ├── root.go             # 命令树组装与同名快捷入口分发
 │   │   ├── root_test.go        # 验证自注册命令与 commands/*.go 一致及 help 输出
 │   │   ├── uninstall.go        # gbin uninstall 入口
@@ -61,6 +64,9 @@ gbin/
 │   ├── config/
 │   │   ├── config.go           # 通用 yaml.v3 按节解码与写回（LoadRaw / LoadSection / SaveSection / FormatYAML）
 │   │   └── config_test.go      # YAML 按节读写、键名大小写/点号保留与格式化测试
+│   ├── daemon/
+│   │   ├── daemon.go           # Setsid 后台进程拉起、就绪握手、状态持久化与 SIGTERM/SIGKILL 停止
+│   │   └── daemon_test.go      # 后台进程状态清理、停止与失败日志回显测试
 │   ├── executil/
 │   │   ├── command.go          # 直接启动子进程并透传标准流
 │   │   ├── pipeline.go         # 原生 OS 管道连接（真实 *os.File 直传保留 TTY）

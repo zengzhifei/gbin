@@ -27,6 +27,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/zengzhifei/gbin/internal/daemon"
 	"github.com/zengzhifei/gbin/internal/registry"
 )
 
@@ -45,6 +46,27 @@ const (
 	aiusageDefaultPort       = 8910
 )
 
+var aiusageDaemonEnv = daemon.EnvKeys{
+	Prefix:      "GBIN_AIUSAGE_",
+	DaemonChild: "GBIN_AIUSAGE_DAEMON_CHILD",
+	ReadyFile:   "GBIN_AIUSAGE_READY_FILE",
+	LogFile:     "GBIN_AIUSAGE_LOG_FILE",
+}
+
+type aiusageInstance struct {
+	Service   string    `json:"service,omitempty"`
+	Provider  string    `json:"provider"`
+	PID       int       `json:"pid"`
+	Host      string    `json:"host"`
+	Port      int       `json:"port"`
+	URL       string    `json:"url"`
+	Detail    string    `json:"detail,omitempty"`
+	DataDir   string    `json:"data_dir"`
+	Daemon    bool      `json:"daemon"`
+	LogFile   string    `json:"log_file,omitempty"`
+	StartedAt time.Time `json:"started_at"`
+}
+
 type aiusageOptions struct {
 	by      string
 	top     int
@@ -56,6 +78,9 @@ type aiusageOptions struct {
 	jsonOut bool
 	dataDir string
 	web     bool
+	daemon  bool
+	status  bool
+	stop    bool
 	host    string
 	port    int
 	noOpen  bool
@@ -198,7 +223,10 @@ func NewAiusage() *cobra.Command {
 			"  gbin aiusage agy --by model -d 7      # 查看近 7 天各模型 Token 分布\n" +
 			"  gbin aiusage agy --id d0f87b          # 下钻查看指定会话每一步的缓存波动\n" +
 			"  gbin aiusage agy --flat --json        # 拆分展示主会话与子代理并输出 JSON\n" +
-			"  gbin aiusage agy --web                # 启动本地实时统计网页仪表盘",
+			"  gbin aiusage agy --web                # 启动本地实时统计网页仪表盘\n" +
+			"  gbin aiusage agy --daemon             # 后台启动本地实时统计网页仪表盘\n" +
+			"  gbin aiusage agy --status             # 查看后台仪表盘运行状态\n" +
+			"  gbin aiusage agy --stop               # 停止后台运行的仪表盘",
 		Args: func(c *cobra.Command, args []string) error {
 			names := strings.Join(availableAiusageProviders(), ", ")
 			if len(args) == 0 {
@@ -232,6 +260,13 @@ func NewAiusage() *cobra.Command {
 				return err
 			}
 
+			if opts.status {
+				return runAiusageStatus(c.OutOrStdout(), provider)
+			}
+			if opts.stop {
+				return runAiusageStop(c.OutOrStdout(), provider)
+			}
+
 			dataDir := strings.TrimSpace(opts.dataDir)
 			if dataDir == "" {
 				var err error
@@ -241,6 +276,9 @@ func NewAiusage() *cobra.Command {
 				}
 			}
 
+			if opts.daemon && !daemon.IsChild(aiusageDaemonEnv) {
+				return runAiusageDaemon(c, provider, dataDir, opts)
+			}
 			if opts.web {
 				return runAiusageWeb(c, provider, dataDir, opts)
 			}
@@ -280,6 +318,9 @@ func NewAiusage() *cobra.Command {
 	flags.BoolVar(&opts.jsonOut, "json", false, "以 JSON 格式输出结果")
 	flags.StringVar(&opts.dataDir, "data-dir", "", "覆盖默认数据目录路径")
 	flags.BoolVar(&opts.web, "web", false, "启动本地实时统计网页仪表盘")
+	flags.BoolVar(&opts.daemon, "daemon", false, "后台启动本地实时统计网页仪表盘（自动启用 --web，日志写入 ~/.gbin/state/daemons/aiusage/）")
+	flags.BoolVar(&opts.status, "status", false, "查看当前 provider 运行中的网页仪表盘状态")
+	flags.BoolVar(&opts.stop, "stop", false, "停止当前 provider 运行中的网页仪表盘")
 	flags.StringVar(&opts.host, "host", aiusageDefaultHost, "Web 仪表盘监听地址")
 	flags.IntVar(&opts.port, "port", aiusageDefaultPort, "Web 仪表盘监听端口")
 	flags.BoolVar(&opts.noOpen, "no-open", false, "启动 Web 仪表盘时不自动打开浏览器")
@@ -302,6 +343,37 @@ func validateAiusageOptions(opts *aiusageOptions) error {
 	}
 	if opts.port < 0 || opts.port > 65535 {
 		return fmt.Errorf("--port 端口超出有效范围 (0-65535): %d", opts.port)
+	}
+	controlCount := 0
+	if opts.daemon {
+		controlCount++
+	}
+	if opts.status {
+		controlCount++
+	}
+	if opts.stop {
+		controlCount++
+	}
+	if controlCount > 1 {
+		return fmt.Errorf("--daemon、--status 与 --stop 不能同时使用")
+	}
+	if opts.status || opts.stop {
+		flagName := "--status"
+		if opts.stop {
+			flagName = "--stop"
+		}
+		if opts.web {
+			return fmt.Errorf("%s 与 --web 不能同时使用", flagName)
+		}
+		if opts.jsonOut {
+			return fmt.Errorf("%s 与 --json 不能同时使用", flagName)
+		}
+		if strings.TrimSpace(opts.id) != "" {
+			return fmt.Errorf("%s 与 --id 不能同时使用", flagName)
+		}
+	}
+	if opts.daemon {
+		opts.web = true
 	}
 	if opts.web && opts.jsonOut {
 		return fmt.Errorf("--web 与 --json 不能同时使用")
@@ -1413,6 +1485,185 @@ func printAiusageSessionDetail(w io.Writer, provider, dataDir string, s aiusageS
 	return tw.Flush()
 }
 
+func aiusageStateDir() (string, error) {
+	return daemon.StateDir("aiusage")
+}
+
+func aiusageInstanceFilename(providerName string) string {
+	return providerName + ".json"
+}
+
+func saveAiusageInstance(inst aiusageInstance) error {
+	stateDir, err := aiusageStateDir()
+	if err != nil {
+		return err
+	}
+	return daemon.SaveState(stateDir, aiusageInstanceFilename(inst.Provider), inst)
+}
+
+func removeAiusageInstance(providerName string) error {
+	stateDir, err := aiusageStateDir()
+	if err != nil {
+		return err
+	}
+	return daemon.RemoveState(stateDir, aiusageInstanceFilename(providerName))
+}
+
+func removeAiusageInstanceIfPID(providerName string, pid int) {
+	inst, ok, err := loadAliveAiusageInstance(providerName)
+	if err != nil {
+		return
+	}
+	if !ok || inst.PID == pid {
+		_ = removeAiusageInstance(providerName)
+	}
+}
+
+func loadAliveAiusageInstance(providerName string) (aiusageInstance, bool, error) {
+	stateDir, err := aiusageStateDir()
+	if err != nil {
+		return aiusageInstance{}, false, err
+	}
+	return daemon.LoadState(stateDir, aiusageInstanceFilename(providerName), func(inst aiusageInstance) int {
+		return inst.PID
+	})
+}
+
+func runAiusageStatus(out io.Writer, provider aiusageProvider) error {
+	inst, ok, err := loadAliveAiusageInstance(provider.Name())
+	if err != nil {
+		return err
+	}
+	if !ok {
+		_, err := fmt.Fprintf(out, "AI 用量仪表盘 (%s) 未在运行\n", provider.Name())
+		return err
+	}
+	mode := "前台"
+	if inst.Daemon {
+		mode = "后台"
+	}
+	fmt.Fprintf(out, "AI 用量仪表盘 (%s) 运行中（%s | PID: %d）\n", inst.Provider, mode, inst.PID)
+	fmt.Fprintf(out, "访问地址: %s\n", inst.URL)
+	fmt.Fprintf(out, "数据目录: %s\n", inst.DataDir)
+	if !inst.StartedAt.IsZero() {
+		fmt.Fprintf(out, "启动时间: %s\n", inst.StartedAt.Local().Format("2006-01-02 15:04:05"))
+	}
+	if inst.LogFile != "" {
+		fmt.Fprintf(out, "日志文件: %s\n", inst.LogFile)
+	}
+	fmt.Fprintf(out, "停止命令: gbin aiusage %s --stop\n", inst.Provider)
+	return nil
+}
+
+func runAiusageStop(out io.Writer, provider aiusageProvider) error {
+	inst, ok, err := loadAliveAiusageInstance(provider.Name())
+	if err != nil {
+		return err
+	}
+	if !ok {
+		_, err := fmt.Fprintf(out, "AI 用量仪表盘 (%s) 未在运行\n", provider.Name())
+		return err
+	}
+	if err := daemon.Stop(inst.PID, 3*time.Second); err != nil {
+		return fmt.Errorf("停止 AI 用量仪表盘失败 (PID %d): %w", inst.PID, err)
+	}
+	_ = removeAiusageInstance(provider.Name())
+	_, err = fmt.Fprintf(out, "已停止 AI 用量仪表盘 (%s) (PID: %d, 地址: %s)\n", inst.Provider, inst.PID, inst.URL)
+	return err
+}
+
+func runAiusageDaemon(cmd *cobra.Command, provider aiusageProvider, dataDir string, opts aiusageOptions) error {
+	out := cmd.OutOrStdout()
+	if existing, ok, err := loadAliveAiusageInstance(provider.Name()); err != nil {
+		return err
+	} else if ok {
+		mode := "前台"
+		if existing.Daemon {
+			mode = "后台"
+		}
+		fmt.Fprintf(out, "AI 用量仪表盘 (%s) 已在运行（%s | PID: %d）: %s\n", existing.Provider, mode, existing.PID, existing.URL)
+		if existing.LogFile != "" {
+			fmt.Fprintf(out, "日志文件: %s\n", existing.LogFile)
+		}
+		if diffs := diffAiusageInstanceFlags(cmd, existing, dataDir, opts); len(diffs) > 0 {
+			fmt.Fprintf(out, "提示: 本次指定的参数（%s）与运行中实例不一致，如需切换请先执行 gbin aiusage %s --stop\n",
+				strings.Join(diffs, "、"), provider.Name())
+		}
+		if !opts.noOpen {
+			openBrowser(existing.URL)
+		}
+		return nil
+	}
+
+	if _, err := provider.Load(dataDir); err != nil {
+		return err
+	}
+
+	stateDir, err := aiusageStateDir()
+	if err != nil {
+		return fmt.Errorf("定位状态目录失败: %w", err)
+	}
+
+	childArgs := []string{
+		"aiusage", provider.Name(),
+		"--web", "--no-open",
+		"--host", opts.host,
+		"--port", strconv.Itoa(opts.port),
+		"--data-dir", dataDir,
+	}
+	if opts.flat {
+		childArgs = append(childArgs, "--flat")
+	}
+	if opts.days > 0 {
+		childArgs = append(childArgs, "--days", strconv.Itoa(opts.days))
+	}
+	if opts.model != "" {
+		childArgs = append(childArgs, "--model", opts.model)
+	}
+	if opts.project != "" {
+		childArgs = append(childArgs, "--project", opts.project)
+	}
+
+	inst, err := daemon.Launch(daemon.LaunchOptions{
+		StateDir: stateDir,
+		LogName:  fmt.Sprintf("aiusage-%s.log", provider.Name()),
+		Args:     childArgs,
+		EnvKeys:  aiusageDaemonEnv,
+	}, func(inst aiusageInstance) bool {
+		return inst.PID > 0 && inst.Port > 0
+	})
+	if err != nil {
+		return err
+	}
+
+	fmt.Fprintf(out, "AI 用量仪表盘 (%s) 已在后台启动 (PID: %d): %s\n", inst.Provider, inst.PID, inst.URL)
+	fmt.Fprintf(out, "数据目录: %s\n", inst.DataDir)
+	if inst.LogFile != "" {
+		fmt.Fprintf(out, "日志文件: %s\n", inst.LogFile)
+	}
+	fmt.Fprintf(out, "查看状态: gbin aiusage %s --status | 停止服务: gbin aiusage %s --stop\n", inst.Provider, inst.Provider)
+
+	if !opts.noOpen {
+		openBrowser(inst.URL)
+	}
+	return nil
+}
+
+func diffAiusageInstanceFlags(cmd *cobra.Command, existing aiusageInstance, dataDir string, opts aiusageOptions) []string {
+	var diffs []string
+	flags := cmd.Flags()
+	if flags.Changed("host") && opts.host != existing.Host {
+		diffs = append(diffs, fmt.Sprintf("--host=%s", opts.host))
+	}
+	if flags.Changed("port") && opts.port != existing.Port {
+		diffs = append(diffs, fmt.Sprintf("--port=%d", opts.port))
+	}
+	if flags.Changed("data-dir") && filepath.Clean(dataDir) != filepath.Clean(existing.DataDir) {
+		diffs = append(diffs, fmt.Sprintf("--data-dir=%s", dataDir))
+	}
+	return diffs
+}
+
 func runAiusageWeb(cmd *cobra.Command, provider aiusageProvider, dataDir string, opts aiusageOptions) error {
 	if _, err := provider.Load(dataDir); err != nil {
 		return err
@@ -1431,6 +1682,25 @@ func runAiusageWeb(cmd *cobra.Command, provider aiusageProvider, dataDir string,
 	}
 	actualPort := ln.Addr().(*net.TCPAddr).Port
 	baseURL := fmt.Sprintf("http://%s", net.JoinHostPort(displayHost, strconv.Itoa(actualPort)))
+
+	daemonChild := daemon.IsChild(aiusageDaemonEnv)
+	inst := aiusageInstance{
+		Service:   "aiusage",
+		Provider:  provider.Name(),
+		PID:       os.Getpid(),
+		Host:      opts.host,
+		Port:      actualPort,
+		URL:       baseURL,
+		Detail:    fmt.Sprintf("%s (%s)", provider.Name(), dataDir),
+		DataDir:   dataDir,
+		Daemon:    daemonChild,
+		LogFile:   daemon.LogFile(aiusageDaemonEnv),
+		StartedAt: time.Now(),
+	}
+	if err := saveAiusageInstance(inst); err != nil {
+		return fmt.Errorf("保存实例状态失败: %w", err)
+	}
+	defer removeAiusageInstanceIfPID(provider.Name(), inst.PID)
 
 	mux := newAiusageWebMux(provider, dataDir, opts)
 	srv := &http.Server{
@@ -1454,10 +1724,12 @@ func runAiusageWeb(cmd *cobra.Command, provider aiusageProvider, dataDir string,
 		errCh <- nil
 	}()
 
+	_ = daemon.SignalReady(aiusageDaemonEnv, inst)
+
 	fmt.Fprintf(cmd.OutOrStdout(), "AI 用量仪表盘 (%s) 已启动: %s\n", provider.Name(), baseURL)
 	fmt.Fprintf(cmd.OutOrStdout(), "数据目录: %s（每 5 秒自动刷新，按 Ctrl+C 退出）\n", dataDir)
 
-	if !opts.noOpen {
+	if !opts.noOpen && !daemonChild {
 		openBrowserAsync(baseURL)
 	}
 
@@ -1472,19 +1744,21 @@ func runAiusageWeb(cmd *cobra.Command, provider aiusageProvider, dataDir string,
 	}
 }
 
+func openBrowser(targetURL string) {
+	var c *exec.Cmd
+	switch runtime.GOOS {
+	case "darwin":
+		c = exec.Command("open", targetURL)
+	case "linux":
+		c = exec.Command("xdg-open", targetURL)
+	default:
+		return
+	}
+	_ = c.Start()
+}
+
 func openBrowserAsync(targetURL string) {
-	go func() {
-		var c *exec.Cmd
-		switch runtime.GOOS {
-		case "darwin":
-			c = exec.Command("open", targetURL)
-		case "linux":
-			c = exec.Command("xdg-open", targetURL)
-		default:
-			return
-		}
-		_ = c.Start()
-	}()
+	go openBrowser(targetURL)
 }
 
 func newAiusageWebMux(provider aiusageProvider, dataDir string, defaultOpts aiusageOptions) *http.ServeMux {
