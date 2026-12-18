@@ -2,11 +2,13 @@ package commands
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/url"
@@ -15,6 +17,7 @@ import (
 	"os/signal"
 	"path"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
@@ -191,7 +194,8 @@ type aiusageProvider interface {
 }
 
 var aiusageProviders = map[string]aiusageProvider{
-	"agy": agyUsageProvider{},
+	"agy":   agyUsageProvider{},
+	"codex": codexUsageProvider{},
 }
 
 func availableAiusageProviders() []string {
@@ -216,14 +220,16 @@ func NewAiusage() *cobra.Command {
 		Use:   "aiusage <provider>",
 		Short: "统计 AI 工具会话的 Token 用量与缓存命中率（支持终端查看与网页仪表盘）",
 		Long: "读取本机 AI 工具的会话记录，统计未命中输入、缓存读取、输出 Token 及缓存命中率。\n" +
-			"默认按主会话归并子代理并输出终端报表，支持按天/模型/项目聚合、单会话逐轮下钻及 --web 实时网页仪表盘。\n" +
-			"当前支持的 provider: agy (Antigravity)。",
+			"默认按主会话归并子代理并输出终端报表，支持按天/模型/项目聚合、单会话逐轮下钻及 --web 实时网页仪表盘（顶部支持 Tab 切换不同 provider）。\n" +
+			"当前支持的 provider: agy (Antigravity)、codex (Codex 未压缩会话)。",
 		Example: "  gbin aiusage agy                      # 查看 Antigravity 最近 20 个会话的 Token 与缓存统计\n" +
+			"  gbin aiusage codex                    # 查看 Codex 最近 20 个未压缩会话的 Token 与缓存统计\n" +
 			"  gbin aiusage agy --by day             # 按天汇总查看每日 Token 消耗与缓存命中率\n" +
-			"  gbin aiusage agy --by model -d 7      # 查看近 7 天各模型 Token 分布\n" +
+			"  gbin aiusage codex --by model -d 7    # 查看近 7 天 Codex 各模型 Token 分布\n" +
 			"  gbin aiusage agy --id d0f87b          # 下钻查看指定会话每一步的缓存波动\n" +
 			"  gbin aiusage agy --flat --json        # 拆分展示主会话与子代理并输出 JSON\n" +
-			"  gbin aiusage agy --web                # 启动本地实时统计网页仪表盘\n" +
+			"  gbin aiusage agy --web                # 启动本地实时统计网页仪表盘（顶部支持切换 AGY / CODEX）\n" +
+			"  gbin aiusage codex --web              # 启动仪表盘并默认打开 CODEX 标签页\n" +
 			"  gbin aiusage agy --daemon             # 后台启动本地实时统计网页仪表盘\n" +
 			"  gbin aiusage agy --status             # 查看后台仪表盘运行状态\n" +
 			"  gbin aiusage agy --stop               # 停止后台运行的仪表盘",
@@ -872,6 +878,850 @@ func parseAgyTimestamp(raw string) time.Time {
 		}
 	}
 	return time.Time{}
+}
+
+// codexUsageProvider 采集 Codex 本地未压缩会话（sessions/**/*.jsonl）的 Token 数据。
+type codexUsageProvider struct{}
+
+func (codexUsageProvider) Name() string        { return "codex" }
+func (codexUsageProvider) Description() string { return "Codex 本地未压缩会话用量统计" }
+
+func (codexUsageProvider) DefaultDataDir() (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("获取用户主目录失败: %w", err)
+	}
+	return filepath.Join(home, ".codex"), nil
+}
+
+type codexThreadRow struct {
+	ID               string `json:"id"`
+	Title            string `json:"title"`
+	CWD              string `json:"cwd"`
+	UpdatedAt        int64  `json:"updated_at"`
+	FirstUserMessage string `json:"first_user_message"`
+	Model            string `json:"model"`
+}
+
+type codexSpawnEdgeRow struct {
+	ParentThreadID string `json:"parent_thread_id"`
+	ChildThreadID  string `json:"child_thread_id"`
+}
+
+type codexStateDBData struct {
+	threads map[string]codexThreadRow
+	parents map[string]string
+}
+
+type codexSessionIndexRow struct {
+	ID         string `json:"id"`
+	ThreadName string `json:"thread_name"`
+	UpdatedAt  string `json:"updated_at"`
+}
+
+type codexParsedRollout struct {
+	SessionID    string
+	ParentID     string
+	CWDList      []string
+	FallbackDesc string
+	LastTS       time.Time
+	Steps        []aiusageStep
+}
+
+type codexRolloutCacheEntry struct {
+	dataDir string
+	modTime int64
+	size    int64
+	parsed  codexParsedRollout
+}
+
+var (
+	codexStateCacheMu sync.RWMutex
+	codexStateCache   = make(map[string]codexStateDBData)
+
+	codexRolloutCacheMu sync.RWMutex
+	codexRolloutCache   = make(map[string]codexRolloutCacheEntry)
+
+	codexSkillPathRe = regexp.MustCompile("(?i)([^/\\s\"'`\\\\]+)[/\\\\]SKILL\\.md")
+)
+
+func (codexUsageProvider) Load(dataDir string) ([]aiusageRawSession, error) {
+	info, err := os.Stat(dataDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, fmt.Errorf("数据目录不存在: %s", dataDir)
+		}
+		return nil, fmt.Errorf("访问数据目录失败: %w", err)
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("数据路径不是目录: %s", dataDir)
+	}
+
+	threadsMap, parentMap := loadCodexStateDB(filepath.Join(dataDir, "state_5.sqlite"))
+	indexMap := loadCodexSessionIndex(filepath.Join(dataDir, "session_index.jsonl"))
+
+	sessionsDir := filepath.Join(dataDir, "sessions")
+	type rolloutFile struct {
+		path    string
+		modTime int64
+		size    int64
+	}
+	var files []rolloutFile
+	if _, statErr := os.Stat(sessionsDir); statErr == nil {
+		if walkErr := filepath.WalkDir(sessionsDir, func(p string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return nil
+			}
+			if d.IsDir() {
+				return nil
+			}
+			// 仅统计未压缩的 .jsonl 会话，跳过 .jsonl.zst 与其他文件
+			if !strings.HasSuffix(strings.ToLower(d.Name()), ".jsonl") {
+				return nil
+			}
+			fi, infoErr := d.Info()
+			if infoErr != nil {
+				return nil
+			}
+			files = append(files, rolloutFile{
+				path:    p,
+				modTime: fi.ModTime().UnixNano(),
+				size:    fi.Size(),
+			})
+			return nil
+		}); walkErr != nil {
+			return nil, fmt.Errorf("遍历 Codex 会话目录失败: %w", walkErr)
+		}
+	} else if !os.IsNotExist(statErr) {
+		return nil, fmt.Errorf("访问 Codex 会话目录失败: %w", statErr)
+	}
+
+	cleanDataDir := filepath.Clean(dataDir)
+	parsedByIdx := make([]codexParsedRollout, len(files))
+	validMask := make([]bool, len(files))
+	currentPaths := make(map[string]struct{}, len(files))
+
+	var missIndices []int
+	codexRolloutCacheMu.RLock()
+	for i, rf := range files {
+		currentPaths[rf.path] = struct{}{}
+		if cached, ok := codexRolloutCache[rf.path]; ok &&
+			cached.dataDir == cleanDataDir &&
+			cached.modTime == rf.modTime &&
+			cached.size == rf.size {
+			parsedByIdx[i] = cached.parsed
+			validMask[i] = true
+			continue
+		}
+		missIndices = append(missIndices, i)
+	}
+	codexRolloutCacheMu.RUnlock()
+
+	if len(missIndices) > 0 {
+		workers := runtime.GOMAXPROCS(0)
+		if workers < 2 {
+			workers = 2
+		}
+		if workers > 8 {
+			workers = 8
+		}
+		if workers > len(missIndices) {
+			workers = len(missIndices)
+		}
+
+		jobs := make(chan int, len(missIndices))
+		for _, idx := range missIndices {
+			jobs <- idx
+		}
+		close(jobs)
+
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for idx := range jobs {
+					parsed, parseErr := parseCodexRollout(files[idx].path)
+					if parseErr != nil {
+						continue
+					}
+					parsedByIdx[idx] = parsed
+					validMask[idx] = true
+				}
+			}()
+		}
+		wg.Wait()
+	}
+
+	codexRolloutCacheMu.Lock()
+	for k, v := range codexRolloutCache {
+		if v.dataDir == cleanDataDir {
+			if _, ok := currentPaths[k]; !ok {
+				delete(codexRolloutCache, k)
+			}
+		}
+	}
+	for _, idx := range missIndices {
+		if !validMask[idx] {
+			continue
+		}
+		rf := files[idx]
+		codexRolloutCache[rf.path] = codexRolloutCacheEntry{
+			dataDir: cleanDataDir,
+			modTime: rf.modTime,
+			size:    rf.size,
+			parsed:  parsedByIdx[idx],
+		}
+	}
+	codexRolloutCacheMu.Unlock()
+
+	out := make([]aiusageRawSession, 0, len(files))
+	for i := range files {
+		if !validMask[i] {
+			continue
+		}
+		parsed := parsedByIdx[i]
+		if parsed.SessionID == "" {
+			continue
+		}
+
+		threadRow := threadsMap[parsed.SessionID]
+		idxRow := indexMap[parsed.SessionID]
+
+		parentID := strings.TrimSpace(parsed.ParentID)
+		if parentID == "" {
+			parentID = strings.TrimSpace(parentMap[parsed.SessionID])
+		}
+
+		title := strings.TrimSpace(threadRow.Title)
+		if title == "" {
+			title = strings.TrimSpace(idxRow.ThreadName)
+		}
+		fallbackDesc := parsed.FallbackDesc
+		if fallbackDesc == "" {
+			if msg := cleanCodexUserText(threadRow.FirstUserMessage); msg != "" {
+				fallbackDesc = truncateOneLine(msg, 50)
+			}
+		}
+
+		var rawDirs []string
+		rawDirs = append(rawDirs, parsed.CWDList...)
+		if strings.TrimSpace(threadRow.CWD) != "" {
+			rawDirs = append(rawDirs, threadRow.CWD)
+		}
+		projects, projectPaths := normalizeProjectDirs(rawDirs)
+
+		lastMod := parsed.LastTS
+		if threadRow.UpdatedAt > 0 {
+			ts := time.Unix(threadRow.UpdatedAt, 0)
+			if ts.After(lastMod) {
+				lastMod = ts
+			}
+		}
+		if idxTS := parseAgyTimestamp(idxRow.UpdatedAt); idxTS.After(lastMod) {
+			lastMod = idxTS
+		}
+
+		steps := append([]aiusageStep(nil), parsed.Steps...)
+		dbModel := strings.TrimSpace(threadRow.Model)
+		if dbModel != "" {
+			for j := range steps {
+				if steps[j].Model == "" {
+					steps[j].Model = dbModel
+				}
+			}
+		}
+
+		out = append(out, aiusageRawSession{
+			ID:           parsed.SessionID,
+			ParentID:     parentID,
+			Title:        title,
+			FallbackDesc: fallbackDesc,
+			Projects:     projects,
+			ProjectPaths: projectPaths,
+			LastModified: lastMod,
+			Steps:        steps,
+		})
+	}
+	return out, nil
+}
+
+func cloneCodexStateData(src codexStateDBData) codexStateDBData {
+	threads := make(map[string]codexThreadRow, len(src.threads))
+	for k, v := range src.threads {
+		threads[k] = v
+	}
+	parents := make(map[string]string, len(src.parents))
+	for k, v := range src.parents {
+		parents[k] = v
+	}
+	return codexStateDBData{threads: threads, parents: parents}
+}
+
+func getCachedCodexStateDB(dbPath string) (map[string]codexThreadRow, map[string]string) {
+	codexStateCacheMu.RLock()
+	defer codexStateCacheMu.RUnlock()
+	if cached, ok := codexStateCache[dbPath]; ok {
+		cloned := cloneCodexStateData(cached)
+		return cloned.threads, cloned.parents
+	}
+	return make(map[string]codexThreadRow), make(map[string]string)
+}
+
+func runSQLiteReadonlyJSON(dbPath, query string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "sqlite3", "-readonly", "-json", "-cmd", ".timeout 3000", dbPath, query)
+	return cmd.Output()
+}
+
+func loadCodexStateDB(dbPath string) (map[string]codexThreadRow, map[string]string) {
+	if _, err := os.Stat(dbPath); err != nil {
+		return make(map[string]codexThreadRow), make(map[string]string)
+	}
+	if _, err := exec.LookPath("sqlite3"); err != nil {
+		return make(map[string]codexThreadRow), make(map[string]string)
+	}
+
+	threadOut, err := runSQLiteReadonlyJSON(dbPath, "SELECT id, title, cwd, updated_at, first_user_message, model FROM threads;")
+	if err != nil {
+		return getCachedCodexStateDB(dbPath)
+	}
+	var threadRows []codexThreadRow
+	if len(strings.TrimSpace(string(threadOut))) > 0 {
+		if err := json.Unmarshal(threadOut, &threadRows); err != nil {
+			return getCachedCodexStateDB(dbPath)
+		}
+	}
+
+	edgeOut, err := runSQLiteReadonlyJSON(dbPath, "SELECT parent_thread_id, child_thread_id FROM thread_spawn_edges;")
+	if err != nil {
+		return getCachedCodexStateDB(dbPath)
+	}
+	var edgeRows []codexSpawnEdgeRow
+	if len(strings.TrimSpace(string(edgeOut))) > 0 {
+		if err := json.Unmarshal(edgeOut, &edgeRows); err != nil {
+			return getCachedCodexStateDB(dbPath)
+		}
+	}
+
+	threads := make(map[string]codexThreadRow, len(threadRows))
+	for _, r := range threadRows {
+		id := strings.TrimSpace(r.ID)
+		if id == "" {
+			continue
+		}
+		r.ID = id
+		threads[id] = r
+	}
+	parents := make(map[string]string, len(edgeRows))
+	for _, e := range edgeRows {
+		child := strings.TrimSpace(e.ChildThreadID)
+		parent := strings.TrimSpace(e.ParentThreadID)
+		if child != "" && parent != "" {
+			parents[child] = parent
+		}
+	}
+
+	if len(threads) > 0 || len(parents) > 0 {
+		data := codexStateDBData{threads: threads, parents: parents}
+		codexStateCacheMu.Lock()
+		codexStateCache[dbPath] = cloneCodexStateData(data)
+		codexStateCacheMu.Unlock()
+	}
+	return threads, parents
+}
+
+func loadCodexSessionIndex(indexPath string) map[string]codexSessionIndexRow {
+	result := make(map[string]codexSessionIndexRow)
+	f, err := os.Open(indexPath)
+	if err != nil {
+		return result
+	}
+	defer f.Close()
+
+	reader := bufio.NewReaderSize(f, 64*1024)
+	for {
+		line, readErr := reader.ReadBytes('\n')
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) > 0 {
+			var row codexSessionIndexRow
+			if err := json.Unmarshal(trimmed, &row); err == nil {
+				id := strings.TrimSpace(row.ID)
+				if id != "" {
+					row.ID = id
+					result[id] = row
+				}
+			}
+		}
+		if readErr != nil {
+			break
+		}
+	}
+	return result
+}
+
+func normalizeProjectDirs(dirs []string) ([]string, []string) {
+	projectSeen := make(map[string]struct{})
+	pathSeen := make(map[string]struct{})
+	var projects []string
+	var paths []string
+
+	for _, raw := range dirs {
+		p := strings.TrimSpace(raw)
+		if p == "" {
+			continue
+		}
+		p = strings.TrimRight(p, "/")
+		if p == "" {
+			continue
+		}
+		if _, ok := pathSeen[p]; !ok {
+			pathSeen[p] = struct{}{}
+			paths = append(paths, p)
+		}
+		base := filepath.Base(p)
+		if base != "" && base != "." && base != "/" {
+			if _, ok := projectSeen[base]; !ok {
+				projectSeen[base] = struct{}{}
+				projects = append(projects, base)
+			}
+		}
+	}
+	return projects, paths
+}
+
+type codexRolloutEnvelope struct {
+	Timestamp string          `json:"timestamp"`
+	Type      string          `json:"type"`
+	Payload   json.RawMessage `json:"payload"`
+}
+
+type codexSessionMetaPayload struct {
+	ID                    string          `json:"id"`
+	SessionID             string          `json:"session_id"`
+	CWD                   string          `json:"cwd"`
+	RuntimeWorkspaceRoots []string        `json:"runtime_workspace_roots"`
+	Source                json.RawMessage `json:"source"`
+	Model                 string          `json:"model"`
+}
+
+type codexTurnContextPayload struct {
+	CWD   string `json:"cwd"`
+	Model string `json:"model"`
+}
+
+type codexContentItem struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
+
+type codexResponseItemPayload struct {
+	Type      string             `json:"type"`
+	Role      string             `json:"role"`
+	Content   []codexContentItem `json:"content"`
+	Name      string             `json:"name"`
+	Arguments string             `json:"arguments"`
+	Input     string             `json:"input"`
+	Server    string             `json:"server"`
+	Tool      string             `json:"tool"`
+}
+
+type codexTokenUsage struct {
+	InputTokens       int64 `json:"input_tokens"`
+	CachedInputTokens int64 `json:"cached_input_tokens"`
+	OutputTokens      int64 `json:"output_tokens"`
+	TotalTokens       int64 `json:"total_tokens"`
+}
+
+type codexTokenInfo struct {
+	TotalTokenUsage *codexTokenUsage `json:"total_token_usage"`
+	LastTokenUsage  *codexTokenUsage `json:"last_token_usage"`
+}
+
+type codexEventMsgPayload struct {
+	Type    string          `json:"type"`
+	Message string          `json:"message"`
+	Info    *codexTokenInfo `json:"info"`
+}
+
+var (
+	kwCodexSessionMeta    = []byte(`"session_meta"`)
+	kwCodexTurnContext    = []byte(`"turn_context"`)
+	kwCodexTokenCount     = []byte(`"token_count"`)
+	kwCodexFunctionCall   = []byte(`"function_call"`)
+	kwCodexCustomToolCall = []byte(`"custom_tool_call"`)
+	kwCodexMCPToolCall    = []byte(`"mcp_tool_call"`)
+	kwCodexUserMessage    = []byte(`"user_message"`)
+	kwCodexMessage        = []byte(`"message"`)
+	kwCodexUserRole       = []byte(`"user"`)
+)
+
+func shouldParseCodexLine(line []byte, needFallbackDesc bool) bool {
+	if bytes.Contains(line, kwCodexTokenCount) ||
+		bytes.Contains(line, kwCodexTurnContext) ||
+		bytes.Contains(line, kwCodexSessionMeta) ||
+		bytes.Contains(line, kwCodexCustomToolCall) ||
+		bytes.Contains(line, kwCodexFunctionCall) ||
+		bytes.Contains(line, kwCodexMCPToolCall) ||
+		bytes.Contains(line, kwCodexUserMessage) {
+		return true
+	}
+	if needFallbackDesc && bytes.Contains(line, kwCodexMessage) && bytes.Contains(line, kwCodexUserRole) {
+		return true
+	}
+	return false
+}
+
+func cleanCodexUserText(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	systemPrefixes := []string{
+		"# AGENTS.md",
+		"<environment_context>",
+		"<INSTRUCTIONS>",
+		"<permissions",
+		"<user_instructions>",
+	}
+	for _, prefix := range systemPrefixes {
+		if strings.HasPrefix(trimmed, prefix) {
+			return ""
+		}
+	}
+	return trimmed
+}
+
+func extractCodexParentID(rawSource json.RawMessage) string {
+	trimmed := bytes.TrimSpace(rawSource)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return ""
+	}
+	var src struct {
+		Subagent *struct {
+			ThreadSpawn *struct {
+				ParentThreadID string `json:"parent_thread_id"`
+			} `json:"thread_spawn"`
+		} `json:"subagent"`
+	}
+	if err := json.Unmarshal(trimmed, &src); err != nil {
+		return ""
+	}
+	if src.Subagent != nil && src.Subagent.ThreadSpawn != nil {
+		return strings.TrimSpace(src.Subagent.ThreadSpawn.ParentThreadID)
+	}
+	return ""
+}
+
+func extractCodexToolAndMCP(p codexResponseItemPayload) (toolLabel, mcpServer string) {
+	if p.Type == "mcp_tool_call" {
+		srv := strings.TrimSpace(p.Server)
+		tool := strings.TrimSpace(p.Tool)
+		if srv != "" {
+			if tool != "" {
+				return srv + ":" + tool, srv
+			}
+			return srv, srv
+		}
+		if tool != "" {
+			return tool, ""
+		}
+		return "mcp_tool_call", ""
+	}
+
+	name := strings.TrimSpace(p.Name)
+	if name == "" {
+		return "", ""
+	}
+	if strings.HasPrefix(name, "mcp__") {
+		rest := strings.TrimPrefix(name, "mcp__")
+		if idx := strings.Index(rest, "__"); idx > 0 {
+			srv := rest[:idx]
+			tool := rest[idx+2:]
+			if tool != "" {
+				return srv + ":" + tool, srv
+			}
+			return srv, srv
+		}
+		return rest, rest
+	}
+	if strings.HasPrefix(name, "mcp_") {
+		rest := strings.TrimPrefix(name, "mcp_")
+		if idx := strings.IndexByte(rest, '_'); idx > 0 {
+			srv := rest[:idx]
+			tool := rest[idx+1:]
+			if tool != "" {
+				return srv + ":" + tool, srv
+			}
+			return srv, srv
+		}
+		return rest, rest
+	}
+	return name, ""
+}
+
+func extractCodexSkills(text string) []string {
+	if !strings.Contains(strings.ToLower(text), "skill.md") {
+		return nil
+	}
+	matches := codexSkillPathRe.FindAllStringSubmatch(text, -1)
+	if len(matches) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(matches))
+	var out []string
+	for _, m := range matches {
+		if len(m) < 2 {
+			continue
+		}
+		sk := strings.TrimSpace(m[1])
+		if sk == "" || sk == "." || sk == ".." {
+			continue
+		}
+		if _, ok := seen[sk]; !ok {
+			seen[sk] = struct{}{}
+			out = append(out, sk)
+		}
+	}
+	return out
+}
+
+func fallbackCodexSessionIDFromPath(filePath string) string {
+	base := filepath.Base(filePath)
+	base = strings.TrimSuffix(base, filepath.Ext(base))
+	// 典型格式: rollout-2026-12-18T05-58-55-01a28603-f125-7e11-948c-bd3e710b9d2e
+	if len(base) > 36 && base[len(base)-37] == '-' {
+		return base[len(base)-36:]
+	}
+	return strings.TrimPrefix(base, "rollout-")
+}
+
+func parseCodexRollout(filePath string) (codexParsedRollout, error) {
+	f, err := os.Open(filePath)
+	if err != nil {
+		return codexParsedRollout{}, err
+	}
+	defer f.Close()
+
+	reader := bufio.NewReaderSize(f, 128*1024)
+	var out codexParsedRollout
+	cwdSeen := make(map[string]struct{})
+	addCWD := func(dir string) {
+		dir = strings.TrimRight(strings.TrimSpace(dir), "/")
+		if dir == "" {
+			return
+		}
+		if _, ok := cwdSeen[dir]; !ok {
+			cwdSeen[dir] = struct{}{}
+			out.CWDList = append(out.CWDList, dir)
+		}
+	}
+
+	var defaultModel string
+	var currentModel string
+	var hasPrevTotal bool
+	var prevTotal codexTokenUsage
+	stepIndex := 0
+
+	pendingTools := make(map[string]int)
+	pendingMCPs := make(map[string]int)
+	pendingSkills := make(map[string]int)
+	pendingToolCalls := 0
+
+	for {
+		line, readErr := reader.ReadBytes('\n')
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) > 0 && shouldParseCodexLine(trimmed, out.FallbackDesc == "") {
+			var env codexRolloutEnvelope
+			if err := json.Unmarshal(trimmed, &env); err == nil {
+				ts := parseAgyTimestamp(env.Timestamp)
+				if ts.After(out.LastTS) {
+					out.LastTS = ts
+				}
+
+				switch env.Type {
+				case "session_meta":
+					var meta codexSessionMetaPayload
+					if err := json.Unmarshal(env.Payload, &meta); err == nil {
+						if sid := strings.TrimSpace(meta.ID); sid != "" {
+							out.SessionID = sid
+						} else if sid := strings.TrimSpace(meta.SessionID); sid != "" {
+							out.SessionID = sid
+						}
+						if p := extractCodexParentID(meta.Source); p != "" {
+							out.ParentID = p
+						}
+						addCWD(meta.CWD)
+						for _, r := range meta.RuntimeWorkspaceRoots {
+							addCWD(r)
+						}
+						if m := strings.TrimSpace(meta.Model); m != "" {
+							defaultModel = m
+						}
+					}
+
+				case "turn_context":
+					var tc codexTurnContextPayload
+					if err := json.Unmarshal(env.Payload, &tc); err == nil {
+						addCWD(tc.CWD)
+						if m := strings.TrimSpace(tc.Model); m != "" {
+							currentModel = m
+						}
+					}
+
+				case "response_item":
+					var item codexResponseItemPayload
+					if err := json.Unmarshal(env.Payload, &item); err == nil {
+						switch item.Type {
+						case "function_call", "custom_tool_call", "mcp_tool_call":
+							pendingToolCalls++
+							if lbl, srv := extractCodexToolAndMCP(item); lbl != "" {
+								pendingTools[lbl]++
+								if srv != "" {
+									pendingMCPs[srv]++
+								}
+							}
+							rawArgs := item.Arguments
+							if rawArgs == "" {
+								rawArgs = item.Input
+							}
+							for _, sk := range extractCodexSkills(rawArgs) {
+								pendingSkills[sk]++
+							}
+						case "message":
+							if out.FallbackDesc == "" && item.Role == "user" {
+								for _, ci := range item.Content {
+									if msg := cleanCodexUserText(ci.Text); msg != "" {
+										out.FallbackDesc = truncateOneLine(msg, 50)
+										break
+									}
+								}
+							}
+						}
+					}
+
+				case "event_msg":
+					var ev codexEventMsgPayload
+					if err := json.Unmarshal(env.Payload, &ev); err == nil {
+						switch ev.Type {
+						case "user_message":
+							if out.FallbackDesc == "" {
+								if msg := cleanCodexUserText(ev.Message); msg != "" {
+									out.FallbackDesc = truncateOneLine(msg, 50)
+								}
+							}
+						case "token_count":
+							if ev.Info == nil {
+								break
+							}
+							var tot codexTokenUsage
+							if ev.Info.TotalTokenUsage != nil {
+								tot = *ev.Info.TotalTokenUsage
+							}
+							if hasPrevTotal && ev.Info.TotalTokenUsage != nil &&
+								tot.InputTokens == prevTotal.InputTokens &&
+								tot.CachedInputTokens == prevTotal.CachedInputTokens &&
+								tot.OutputTokens == prevTotal.OutputTokens &&
+								tot.TotalTokens == prevTotal.TotalTokens {
+								break
+							}
+
+							var usage codexTokenUsage
+							if ev.Info.LastTokenUsage != nil {
+								usage = *ev.Info.LastTokenUsage
+							}
+							if usage.InputTokens == 0 && usage.CachedInputTokens == 0 && usage.OutputTokens == 0 && usage.TotalTokens == 0 && hasPrevTotal && ev.Info.TotalTokenUsage != nil {
+								if d := tot.InputTokens - prevTotal.InputTokens; d > 0 {
+									usage.InputTokens = d
+								}
+								if d := tot.CachedInputTokens - prevTotal.CachedInputTokens; d > 0 {
+									usage.CachedInputTokens = d
+								}
+								if d := tot.OutputTokens - prevTotal.OutputTokens; d > 0 {
+									usage.OutputTokens = d
+								}
+							}
+
+							if ev.Info.TotalTokenUsage != nil {
+								prevTotal = tot
+								hasPrevTotal = true
+							}
+
+							totalInput := usage.InputTokens
+							if totalInput < 0 {
+								totalInput = 0
+							}
+							cacheRead := usage.CachedInputTokens
+							if cacheRead < 0 {
+								cacheRead = 0
+							}
+							if cacheRead > totalInput {
+								cacheRead = totalInput
+							}
+							uncached := totalInput - cacheRead
+							output := usage.OutputTokens
+							if output < 0 {
+								output = 0
+							}
+
+							if totalInput == 0 && output == 0 {
+								break
+							}
+
+							stepIndex++
+							modelName := currentModel
+							if modelName == "" {
+								modelName = defaultModel
+							}
+							sessID := out.SessionID
+							if sessID == "" {
+								sessID = fallbackCodexSessionIDFromPath(filePath)
+							}
+							out.Steps = append(out.Steps, aiusageStep{
+								SessionID:     sessID,
+								StepIndex:     stepIndex,
+								Type:          "TOKEN_COUNT",
+								Status:        "DONE",
+								Model:         modelName,
+								CreatedAt:     ts,
+								UncachedInput: uncached,
+								CacheRead:     cacheRead,
+								TotalInput:    totalInput,
+								Output:        output,
+								TotalTokens:   totalInput + output,
+								CacheHitRate:  calcCacheHitRate(cacheRead, totalInput),
+								ToolCalls:     pendingToolCalls,
+								Tools:         aggregateNameCounts(pendingTools),
+								MCPs:          aggregateNameCounts(pendingMCPs),
+								Skills:        aggregateNameCounts(pendingSkills),
+							})
+							pendingTools = make(map[string]int)
+							pendingMCPs = make(map[string]int)
+							pendingSkills = make(map[string]int)
+							pendingToolCalls = 0
+						}
+					}
+				}
+			}
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
+			return out, readErr
+		}
+	}
+
+	if out.SessionID == "" {
+		out.SessionID = fallbackCodexSessionIDFromPath(filePath)
+	}
+	for i := range out.Steps {
+		if out.Steps[i].SessionID == "" || out.Steps[i].SessionID != out.SessionID {
+			out.Steps[i].SessionID = out.SessionID
+		}
+	}
+	return out, nil
 }
 
 func truncateOneLine(s string, maxRunes int) string {
@@ -1595,6 +2445,26 @@ func runAiusageDaemon(cmd *cobra.Command, provider aiusageProvider, dataDir stri
 		return nil
 	}
 
+	if opts.port != 0 {
+		for _, otherName := range availableAiusageProviders() {
+			if otherName == provider.Name() {
+				continue
+			}
+			otherInst, ok, err := loadAliveAiusageInstance(otherName)
+			if err != nil || !ok {
+				continue
+			}
+			if otherInst.Host == opts.host && otherInst.Port == opts.port {
+				targetURL := strings.TrimRight(otherInst.URL, "/") + "/?provider=" + url.QueryEscape(provider.Name())
+				fmt.Fprintf(out, "已复用运行中的 AI 用量仪表盘 (%s | PID: %d): %s\n", otherInst.Provider, otherInst.PID, targetURL)
+				if !opts.noOpen {
+					openBrowser(targetURL)
+				}
+				return nil
+			}
+		}
+	}
+
 	if _, err := provider.Load(dataDir); err != nil {
 		return err
 	}
@@ -1761,6 +2631,36 @@ func openBrowserAsync(targetURL string) {
 	go openBrowser(targetURL)
 }
 
+type aiusageWebProviderInfo struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	DataDir     string `json:"data_dir"`
+	Available   bool   `json:"available"`
+}
+
+type aiusageWebProvidersResp struct {
+	DefaultProvider string                   `json:"default_provider"`
+	Providers       []aiusageWebProviderInfo `json:"providers"`
+}
+
+var errUnknownWebProvider = errors.New("unknown provider")
+
+func resolveWebProvider(queryProvider string, defaultProvider aiusageProvider, defaultDataDir string) (aiusageProvider, string, error) {
+	name := strings.ToLower(strings.TrimSpace(queryProvider))
+	if name == "" || name == defaultProvider.Name() {
+		return defaultProvider, defaultDataDir, nil
+	}
+	p, ok := aiusageProviders[name]
+	if !ok {
+		return nil, "", fmt.Errorf("%w: 不支持的 provider %q（当前可用: %s）", errUnknownWebProvider, queryProvider, strings.Join(availableAiusageProviders(), ", "))
+	}
+	dir, err := p.DefaultDataDir()
+	if err != nil {
+		return nil, "", err
+	}
+	return p, dir, nil
+}
+
 func newAiusageWebMux(provider aiusageProvider, dataDir string, defaultOpts aiusageOptions) *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
@@ -1772,12 +2672,56 @@ func newAiusageWebMux(provider aiusageProvider, dataDir string, defaultOpts aius
 		_, _ = io.WriteString(w, aiusageWebHTML)
 	})
 
+	mux.HandleFunc("/api/providers", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		names := availableAiusageProviders()
+		items := make([]aiusageWebProviderInfo, 0, len(names))
+		for _, name := range names {
+			p := aiusageProviders[name]
+			dir := ""
+			if name == provider.Name() {
+				dir = dataDir
+			} else if d, err := p.DefaultDataDir(); err == nil {
+				dir = d
+			}
+			avail := false
+			if dir != "" {
+				if fi, err := os.Stat(dir); err == nil && fi.IsDir() {
+					avail = true
+				}
+			}
+			items = append(items, aiusageWebProviderInfo{
+				Name:        name,
+				Description: p.Description(),
+				DataDir:     dir,
+				Available:   avail,
+			})
+		}
+		writeWebJSON(w, http.StatusOK, aiusageWebProvidersResp{
+			DefaultProvider: provider.Name(),
+			Providers:       items,
+		})
+	})
+
 	mux.HandleFunc("/api/overview", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 			return
 		}
 		q := r.URL.Query()
+		targetProvider, targetDataDir, err := resolveWebProvider(q.Get("provider"), provider, dataDir)
+		if err != nil {
+			status := http.StatusInternalServerError
+			if errors.Is(err, errUnknownWebProvider) {
+				status = http.StatusBadRequest
+			}
+			writeWebJSONError(w, status, err.Error())
+			return
+		}
+
 		reqOpts := aiusageOptions{
 			by:      aiusageBySession,
 			top:     0,
@@ -1795,13 +2739,17 @@ func newAiusageWebMux(provider aiusageProvider, dataDir string, defaultOpts aius
 			reqOpts.flat = flatStr == "1" || strings.EqualFold(flatStr, "true")
 		}
 
-		rawSessions, err := provider.Load(dataDir)
+		rawSessions, err := targetProvider.Load(targetDataDir)
 		if err != nil {
-			writeWebJSONError(w, http.StatusInternalServerError, err.Error())
+			status := http.StatusInternalServerError
+			if targetProvider.Name() != provider.Name() {
+				status = http.StatusNotFound
+			}
+			writeWebJSONError(w, status, err.Error())
 			return
 		}
 
-		report := buildAiusageReport(provider.Name(), dataDir, rawSessions, reqOpts, time.Now())
+		report := buildAiusageReport(targetProvider.Name(), targetDataDir, rawSessions, reqOpts, time.Now())
 		if search := strings.ToLower(strings.TrimSpace(q.Get("q"))); search != "" {
 			var filtered []aiusageSession
 			for _, s := range report.Sessions {
@@ -1827,6 +2775,16 @@ func newAiusageWebMux(provider aiusageProvider, dataDir string, defaultOpts aius
 		}
 
 		q := r.URL.Query()
+		targetProvider, targetDataDir, err := resolveWebProvider(q.Get("provider"), provider, dataDir)
+		if err != nil {
+			status := http.StatusInternalServerError
+			if errors.Is(err, errUnknownWebProvider) {
+				status = http.StatusBadRequest
+			}
+			writeWebJSONError(w, status, err.Error())
+			return
+		}
+
 		reqOpts := aiusageOptions{
 			id:      id,
 			model:   strings.TrimSpace(q.Get("model")),
@@ -1843,9 +2801,13 @@ func newAiusageWebMux(provider aiusageProvider, dataDir string, defaultOpts aius
 			reqOpts.flat = flatStr == "1" || strings.EqualFold(flatStr, "true")
 		}
 
-		rawSessions, err := provider.Load(dataDir)
+		rawSessions, err := targetProvider.Load(targetDataDir)
 		if err != nil {
-			writeWebJSONError(w, http.StatusInternalServerError, err.Error())
+			status := http.StatusInternalServerError
+			if targetProvider.Name() != provider.Name() {
+				status = http.StatusNotFound
+			}
+			writeWebJSONError(w, status, err.Error())
 			return
 		}
 		detail, err := buildAiusageSessionDetail(rawSessions, reqOpts, time.Now())
@@ -1922,6 +2884,15 @@ const aiusageWebHTML = `<!doctype html>
   .title-wrap h1 { margin: 0; font-size: 20px; font-weight: 600; display: flex; align-items: center; gap: 10px; }
   .badge { font-size: 12px; padding: 2px 8px; border-radius: 999px; background: rgba(96,165,250,0.16); color: var(--accent); border: 1px solid rgba(96,165,250,0.35); }
   .subtitle { font-size: 12px; color: var(--muted); margin-top: 4px; word-break: break-all; }
+  .header-right { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+  .provider-tabs { display: inline-flex; gap: 4px; padding: 4px; border-radius: 10px; background: var(--panel); border: 1px solid var(--border); }
+  .provider-tab {
+    background: transparent; border: 1px solid transparent; color: var(--muted);
+    border-radius: 7px; padding: 5px 12px; font-size: 12px; font-weight: 600; letter-spacing: 0.04em;
+  }
+  .provider-tab:hover { color: var(--text); border-color: transparent; background: rgba(96,165,250,0.08); }
+  .provider-tab.active { background: rgba(96,165,250,0.18); color: var(--accent); border-color: rgba(96,165,250,0.38); }
+  .provider-tab.unavailable { opacity: 0.55; }
   .controls {
     display: flex; flex-wrap: wrap; gap: 10px; align-items: center;
     background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; margin-bottom: 18px;
@@ -2000,7 +2971,10 @@ const aiusageWebHTML = `<!doctype html>
       <h1>AI 用量与缓存命中率仪表盘 <span class="badge" id="providerBadge">-</span></h1>
       <div class="subtitle" id="metaLine">加载中...</div>
     </div>
-    <div class="subtitle" id="refreshStatus"></div>
+    <div class="header-right">
+      <div class="provider-tabs" id="providerTabs" role="tablist" aria-label="AI Provider"></div>
+      <div class="subtitle" id="refreshStatus"></div>
+    </div>
   </div>
 
   <div class="controls">
@@ -2119,7 +3093,7 @@ const aiusageWebHTML = `<!doctype html>
 
 <script>
 (() => {
-  const state = { sortBy: 'last_activity', sortDir: 'desc', data: null, activeSessionId: null, timer: null };
+  const state = { sortBy: 'last_activity', sortDir: 'desc', data: null, activeSessionId: null, timer: null, activeProvider: '', providers: [] };
   const $ = (id) => document.getElementById(id);
 
   function fmtTok(n) {
@@ -2177,6 +3151,7 @@ const aiusageWebHTML = `<!doctype html>
 
   function buildParams() {
     const p = new URLSearchParams();
+    if (state.activeProvider) p.set('provider', state.activeProvider);
     p.set('days', $('daysSelect').value);
     if ($('modelSelect').value) p.set('model', $('modelSelect').value);
     if ($('projectSelect').value) p.set('project', $('projectSelect').value);
@@ -2185,10 +3160,79 @@ const aiusageWebHTML = `<!doctype html>
     return p;
   }
 
+  function renderProviderTabs() {
+    const wrap = $('providerTabs');
+    if (!state.providers.length) {
+      wrap.innerHTML = '';
+      return;
+    }
+    wrap.innerHTML = state.providers.map(p => {
+      const cls = ['provider-tab'];
+      if (p.name === state.activeProvider) cls.push('active');
+      if (!p.available) cls.push('unavailable');
+      const title = p.description + (p.available ? '' : '（本机暂无数据目录）');
+      return '<button type="button" role="tab" class="' + cls.join(' ') + '" data-provider="' + esc(p.name) + '" title="' + esc(title) + '">' + esc(p.name.toUpperCase()) + '</button>';
+    }).join('');
+    wrap.querySelectorAll('button.provider-tab').forEach(btn => {
+      btn.addEventListener('click', () => switchProvider(btn.dataset.provider));
+    });
+  }
+
+  function switchProvider(name) {
+    if (!name || name === state.activeProvider) return;
+    state.activeProvider = name;
+    renderProviderTabs();
+    const u = new URL(window.location.href);
+    u.searchParams.set('provider', name);
+    window.history.replaceState(null, '', u.pathname + u.search);
+    $('modelSelect').value = '';
+    $('projectSelect').value = '';
+    closeDrawer();
+    loadOverview().catch(err => renderLoadError(err));
+  }
+
+  function renderLoadError(err) {
+    state.data = null;
+    const badge = state.activeProvider ? state.activeProvider.toUpperCase() : '-';
+    $('providerBadge').textContent = badge;
+    $('metaLine').textContent = '加载失败: ' + (err && err.message ? err.message : '未知错误');
+    $('refreshStatus').textContent = '更新于 ' + new Date().toLocaleTimeString();
+    $('kpiTotal').textContent = '-';
+    $('kpiTotal').title = '';
+    $('kpiSessions').textContent = '暂无可用会话';
+    $('kpiCache').textContent = '-';
+    $('kpiCache').title = '';
+    $('kpiTotalInput').textContent = '总输入 -';
+    $('kpiUncached').textContent = '-';
+    $('kpiUncached').title = '';
+    $('kpiOutput').textContent = '-';
+    $('kpiSteps').textContent = '共 0 步请求';
+    $('kpiHit').textContent = '-';
+    $('kpiHitBar').style.width = '0%';
+    renderDailyChart([]);
+    renderModelTable([]);
+    renderSessionsTable([]);
+  }
+
+  async function initProviders() {
+    const res = await fetch('/api/providers');
+    if (!res.ok) return;
+    const data = await res.json();
+    state.providers = data.providers || [];
+    const urlProvider = (new URLSearchParams(window.location.search).get('provider') || '').trim().toLowerCase();
+    const valid = state.providers.some(p => p.name === urlProvider);
+    state.activeProvider = valid ? urlProvider : (data.default_provider || (state.providers[0] ? state.providers[0].name : ''));
+    renderProviderTabs();
+  }
+
   async function loadOverview() {
     const res = await fetch('/api/overview?' + buildParams().toString());
     const data = await res.json();
-    if (!res.ok) throw new Error(data.error || '加载失败');
+    if (!res.ok) {
+      const err = new Error(data.error || '加载失败');
+      renderLoadError(err);
+      return;
+    }
     state.data = data;
     renderOverview(data);
     if (state.activeSessionId) {
@@ -2341,6 +3385,7 @@ const aiusageWebHTML = `<!doctype html>
 
   async function loadSessionDetail(id, silent) {
     const p = new URLSearchParams();
+    if (state.activeProvider) p.set('provider', state.activeProvider);
     p.set('days', $('daysSelect').value);
     if ($('modelSelect').value) p.set('model', $('modelSelect').value);
     if ($('projectSelect').value) p.set('project', $('projectSelect').value);
@@ -2475,10 +3520,12 @@ const aiusageWebHTML = `<!doctype html>
   }
   $('autoCheck').addEventListener('change', resetAutoTimer);
 
-  loadOverview().catch(err => {
-    $('metaLine').textContent = '加载失败: ' + err.message;
-  });
-  resetAutoTimer();
+  initProviders()
+    .catch(() => {})
+    .finally(() => {
+      loadOverview().catch(err => renderLoadError(err));
+      resetAutoTimer();
+    });
 })();
 </script>
 </body>

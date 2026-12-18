@@ -136,11 +136,13 @@ gbin ipinfo 2001:db8::1/64 --json   # 以 JSON 格式输出子网或地址信息
 
 ```sh
 gbin aiusage agy                    # 查看 Antigravity 最近 20 个会话的 Token 与缓存统计
+gbin aiusage codex                  # 查看 Codex 最近 20 个未压缩会话的 Token 与缓存统计
 gbin aiusage agy --by day           # 按天汇总查看每日 Token 消耗与缓存命中率
-gbin aiusage agy --by model -d 7    # 查看近 7 天各模型 Token 分布
+gbin aiusage codex --by model -d 7  # 查看近 7 天 Codex 各模型 Token 分布
 gbin aiusage agy --id d0f87b        # 下钻查看指定会话每一步的缓存波动、子代理及 MCP/Skill 明细
 gbin aiusage agy --flat --json      # 拆分展示主会话与子代理并输出 JSON
-gbin aiusage agy --web              # 启动本地实时统计网页仪表盘（默认 127.0.0.1:8910）
+gbin aiusage agy --web              # 启动本地实时统计网页仪表盘（默认 127.0.0.1:8910，顶部支持 Tab 切换 AGY / CODEX）
+gbin aiusage codex --web            # 启动仪表盘并默认打开 CODEX 标签页
 gbin aiusage agy --daemon           # 后台启动本地实时统计网页仪表盘（自动启用 --web）
 gbin aiusage agy --status           # 查看后台仪表盘运行状态
 gbin aiusage agy --stop             # 停止后台运行的仪表盘

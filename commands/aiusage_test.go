@@ -568,3 +568,313 @@ func TestAiusageDaemonStatusIdempotentAndStop(t *testing.T) {
 		t.Fatalf("expected not running after stop, err=%v out:\n%s", err, statusAfter)
 	}
 }
+
+func writeCodexRollout(t *testing.T, path string, lines []string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	content := strings.Join(lines, "\n") + "\n"
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func buildCodexFixture(t *testing.T, withMeta bool) (string, string, time.Time) {
+	t.Helper()
+	dir := t.TempDir()
+	now := time.Now().UTC().Truncate(time.Second)
+	t1 := now.Add(-2 * time.Hour).Format(time.RFC3339)
+	t2 := now.Add(-1 * time.Hour).Format(time.RFC3339)
+	tSub := now.Add(-30 * time.Minute).Format(time.RFC3339)
+
+	hugeWorldBlob := strings.Repeat("w", 1200*1024)
+	mainPath := filepath.Join(dir, "sessions", "2026", "12", "18", "rollout-2026-12-18T10-00-00-main-1111.jsonl")
+	writeCodexRollout(t, mainPath, []string{
+		fmt.Sprintf(`{"timestamp":%q,"type":"session_meta","payload":{"id":"main-1111","cwd":"/Users/dev/codex-app","source":"vscode","model":"gpt-6.1-sol"}}`, t1),
+		fmt.Sprintf(`{"timestamp":%q,"type":"turn_context","payload":{"cwd":"/Users/dev/codex-app","model":"gpt-6.1-sol"}}`, t1),
+		fmt.Sprintf(`{"timestamp":%q,"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"# AGENTS.md instructions\n<INSTRUCTIONS>ignore me</INSTRUCTIONS>"}]}}`, t1),
+		fmt.Sprintf(`{"timestamp":%q,"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"实现 codex token 统计"}]}}`, t1),
+		fmt.Sprintf(`{"timestamp":%q,"type":"world_state","payload":{"blob":%q}}`, t1, hugeWorldBlob),
+		`{corrupt json line should be ignored`,
+		fmt.Sprintf(`{"timestamp":%q,"type":"response_item","payload":{"type":"custom_tool_call","name":"exec","input":"read /Users/dev/.agents/skills/my-skill/SKILL.md"}}`, t1),
+		fmt.Sprintf(`{"timestamp":%q,"type":"response_item","payload":{"type":"function_call","name":"mcp__context7__query-docs","arguments":"{}"}}`, t1),
+		fmt.Sprintf(`{"timestamp":%q,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1000,"cached_input_tokens":700,"output_tokens":100,"total_tokens":1100},"last_token_usage":{"input_tokens":1000,"cached_input_tokens":700,"output_tokens":100,"total_tokens":1100}}}}`, t1),
+		fmt.Sprintf(`{"timestamp":%q,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1000,"cached_input_tokens":700,"output_tokens":100,"total_tokens":1100},"last_token_usage":{"input_tokens":1000,"cached_input_tokens":700,"output_tokens":100,"total_tokens":1100}}}}`, t1),
+		fmt.Sprintf(`{"timestamp":%q,"type":"event_msg","payload":{"type":"token_count","info":null}}`, t1),
+		fmt.Sprintf(`{"timestamp":%q,"type":"response_item","payload":{"type":"mcp_tool_call","server":"github","tool":"get_issue"}}`, t2),
+		fmt.Sprintf(`{"timestamp":%q,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1500,"cached_input_tokens":1100,"output_tokens":150,"total_tokens":1650},"last_token_usage":{"input_tokens":500,"cached_input_tokens":400,"output_tokens":50,"total_tokens":550}}}}`, t2),
+	})
+
+	subPath := filepath.Join(dir, "sessions", "2026", "12", "18", "rollout-2026-12-18T10-05-00-sub-2222.jsonl")
+	writeCodexRollout(t, subPath, []string{
+		fmt.Sprintf(`{"timestamp":%q,"type":"session_meta","payload":{"id":"sub-2222","cwd":"/Users/dev/codex-app","source":{"subagent":{"thread_spawn":{"parent_thread_id":"main-1111"}}}}}`, tSub),
+		fmt.Sprintf(`{"timestamp":%q,"type":"turn_context","payload":{"cwd":"/Users/dev/codex-app","model":"gpt-6.1-mini"}}`, tSub),
+		fmt.Sprintf(`{"timestamp":%q,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":300,"cached_input_tokens":200,"output_tokens":40,"total_tokens":340},"last_token_usage":{"input_tokens":300,"cached_input_tokens":200,"output_tokens":40,"total_tokens":340}}}}`, tSub),
+	})
+
+	// 压缩会话 .jsonl.zst 与归档会话 archived_sessions/ 必须被跳过
+	zstPath := filepath.Join(dir, "sessions", "2026", "12", "10", "rollout-2026-12-10T01-00-00-old-3333.jsonl.zst")
+	if err := os.MkdirAll(filepath.Dir(zstPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(zstPath, []byte{0x28, 0xb5, 0x2f, 0xfd, 0x00}, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	archPath := filepath.Join(dir, "archived_sessions", "rollout-2026-12-01T01-00-00-arch-4444.jsonl")
+	writeCodexRollout(t, archPath, []string{
+		fmt.Sprintf(`{"timestamp":%q,"type":"session_meta","payload":{"id":"arch-4444","cwd":"/Users/dev/archived"}}`, t1),
+		fmt.Sprintf(`{"timestamp":%q,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":99999,"cached_input_tokens":0,"output_tokens":1,"total_tokens":100000},"last_token_usage":{"input_tokens":99999,"cached_input_tokens":0,"output_tokens":1,"total_tokens":100000}}}}`, t1),
+	})
+
+	if withMeta {
+		idxLine := fmt.Sprintf(`{"id":"main-1111","thread_name":"Codex 统计主会话","updated_at":%q}`, t2) + "\n"
+		if err := os.WriteFile(filepath.Join(dir, "session_index.jsonl"), []byte(idxLine), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if sqlitePath, err := exec.LookPath("sqlite3"); err == nil && sqlitePath != "" {
+			dbPath := filepath.Join(dir, "state_5.sqlite")
+			sqlStmt := fmt.Sprintf(`
+CREATE TABLE threads (
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL DEFAULT "",
+  cwd TEXT NOT NULL DEFAULT "",
+  updated_at INTEGER NOT NULL DEFAULT 0,
+  first_user_message TEXT NOT NULL DEFAULT "",
+  model TEXT NOT NULL DEFAULT ""
+);
+CREATE TABLE thread_spawn_edges (
+  parent_thread_id TEXT NOT NULL,
+  child_thread_id TEXT NOT NULL PRIMARY KEY
+);
+INSERT INTO threads VALUES ('main-1111', 'Codex 统计主会话', '/Users/dev/codex-app', %d, '实现 codex token 统计', 'gpt-6.1-sol');
+INSERT INTO thread_spawn_edges VALUES ('main-1111', 'sub-2222');
+`, now.Unix())
+			cmd := exec.Command(sqlitePath, dbPath)
+			cmd.Stdin = strings.NewReader(sqlStmt)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("init codex sqlite fixture failed: %v\n%s", err, out)
+			}
+		}
+	}
+
+	return dir, mainPath, now
+}
+
+func TestAiusageCodexAggregationAndFiltering(t *testing.T) {
+	dir, mainPath, now := buildCodexFixture(t, true)
+
+	// 默认归并子代理模式
+	out, err := runAiusageCmd(t, "codex", "--data-dir", dir, "--json")
+	if err != nil {
+		t.Fatalf("aiusage codex json failed: %v", err)
+	}
+	var rep testReport
+	if err := json.Unmarshal([]byte(out), &rep); err != nil {
+		t.Fatalf("unmarshal codex report: %v\n%s", err, out)
+	}
+	if rep.Provider != "codex" {
+		t.Fatalf("expected provider codex, got %q", rep.Provider)
+	}
+	if rep.Summary.SessionCount != 1 || rep.Summary.SubagentCount != 1 {
+		t.Fatalf("expected 1 rolled-up session and 1 subagent, got %d/%d", rep.Summary.SessionCount, rep.Summary.SubagentCount)
+	}
+	if rep.Summary.Metrics.Steps != 3 {
+		t.Fatalf("expected 3 deduplicated steps, got %d", rep.Summary.Metrics.Steps)
+	}
+	if rep.Summary.Metrics.UncachedInput != 500 || rep.Summary.Metrics.CacheRead != 1300 || rep.Summary.Metrics.TotalInput != 1800 || rep.Summary.Metrics.Output != 190 || rep.Summary.Metrics.TotalTokens != 1990 {
+		t.Fatalf("unexpected codex summary metrics: %+v", rep.Summary.Metrics)
+	}
+	first := rep.Sessions[0]
+	if first.ID != "main-1111" || first.Title != "Codex 统计主会话" || len(first.Projects) != 1 || first.Projects[0] != "codex-app" {
+		t.Fatalf("unexpected codex session metadata: %+v", first)
+	}
+	if len(first.MCPs) != 2 || len(first.Skills) != 1 || first.Skills[0].Name != "my-skill" {
+		t.Fatalf("unexpected codex MCPs/Skills: mcps=%+v skills=%+v", first.MCPs, first.Skills)
+	}
+
+	// --flat 平铺模式
+	flatOut, err := runAiusageCmd(t, "codex", "--data-dir", dir, "--flat", "--json")
+	if err != nil {
+		t.Fatalf("aiusage codex --flat failed: %v", err)
+	}
+	var flatRep testReport
+	if err := json.Unmarshal([]byte(flatOut), &flatRep); err != nil {
+		t.Fatal(err)
+	}
+	if flatRep.Summary.SessionCount != 2 || flatRep.Summary.SubagentCount != 0 {
+		t.Fatalf("expected 2 flat sessions, got %d/%d", flatRep.Summary.SessionCount, flatRep.Summary.SubagentCount)
+	}
+
+	// --id 下钻
+	detailOut, err := runAiusageCmd(t, "codex", "--data-dir", dir, "--id", "main")
+	if err != nil {
+		t.Fatalf("aiusage codex --id main failed: %v", err)
+	}
+	for _, want := range []string{"会话详情 (codex): main-1111", "context7:query-docs(1)", "github:get_issue(1)", "exec(1)", "Skill: my-skill(1)"} {
+		if !strings.Contains(detailOut, want) {
+			t.Fatalf("expected %q in codex detail output:\n%s", want, detailOut)
+		}
+	}
+
+	// 验证文件变化时内存缓存自动失效并刷新
+	f, err := os.OpenFile(mainPath, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	extraTS := now.Add(-10 * time.Minute).Format(time.RFC3339)
+	extraLine := fmt.Sprintf(`{"timestamp":%q,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1700,"cached_input_tokens":1200,"output_tokens":160,"total_tokens":1860},"last_token_usage":{"input_tokens":200,"cached_input_tokens":100,"output_tokens":10,"total_tokens":210}}}}`+"\n", extraTS)
+	if _, err := f.WriteString(extraLine); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	_ = f.Close()
+
+	updatedOut, err := runAiusageCmd(t, "codex", "--data-dir", dir, "--json")
+	if err != nil {
+		t.Fatalf("aiusage codex after append failed: %v", err)
+	}
+	var updatedRep testReport
+	if err := json.Unmarshal([]byte(updatedOut), &updatedRep); err != nil {
+		t.Fatal(err)
+	}
+	if updatedRep.Summary.Metrics.Steps != 4 || updatedRep.Summary.Metrics.TotalTokens != 2200 {
+		t.Fatalf("expected updated cache metrics (4 steps, 2200 tokens), got: %+v", updatedRep.Summary.Metrics)
+	}
+
+	// 无 DB 与 session_index 时：自动跳过 # AGENTS.md 取真实用户首条消息作为标题
+	noMetaDir, _, _ := buildCodexFixture(t, false)
+	noMetaOut, err := runAiusageCmd(t, "codex", "--data-dir", noMetaDir)
+	if err != nil {
+		t.Fatalf("aiusage codex without meta failed: %v", err)
+	}
+	if !strings.Contains(noMetaOut, "实现 codex token 统计") || strings.Contains(noMetaOut, "AGENTS.md") {
+		t.Fatalf("expected clean fallback title without AGENTS.md, got:\n%s", noMetaOut)
+	}
+}
+
+func TestAiusageWebMultiProviderTabs(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	codexDir, _, _ := buildCodexFixture(t, true)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var out bytes.Buffer
+	cmd := commands.NewAiusage()
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	cmd.SilenceUsage = true
+	cmd.SilenceErrors = true
+	cmd.SetArgs([]string{"codex", "--data-dir", codexDir, "--web", "--port", fmt.Sprintf("%d", port), "--no-open"})
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- cmd.ExecuteContext(ctx)
+	}()
+
+	baseURL := fmt.Sprintf("http://127.0.0.1:%d", port)
+	client := &http.Client{Timeout: 2 * time.Second}
+
+	var resp *http.Response
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		resp, err = client.Get(baseURL + "/api/providers")
+		if err == nil {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if err != nil {
+		cancel()
+		<-errCh
+		t.Fatalf("web server did not become ready: %v\nout=%s", err, out.String())
+	}
+	provBody, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on /api/providers, got %d: %s", resp.StatusCode, provBody)
+	}
+	var provResp struct {
+		DefaultProvider string `json:"default_provider"`
+		Providers       []struct {
+			Name      string `json:"name"`
+			Available bool   `json:"available"`
+		} `json:"providers"`
+	}
+	if err := json.Unmarshal(provBody, &provResp); err != nil {
+		t.Fatalf("invalid /api/providers json: %v", err)
+	}
+	if provResp.DefaultProvider != "codex" || len(provResp.Providers) < 2 {
+		t.Fatalf("unexpected /api/providers response: %+v", provResp)
+	}
+
+	// 验证 HTML 包含顶部 Tab 结构
+	htmlResp, err := client.Get(baseURL + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	htmlBody, _ := io.ReadAll(htmlResp.Body)
+	_ = htmlResp.Body.Close()
+	htmlStr := string(htmlBody)
+	for _, want := range []string{`id="providerTabs"`, `.provider-tab`, `switchProvider`, `initProviders`} {
+		if !strings.Contains(htmlStr, want) {
+			t.Fatalf("expected %q in html response", want)
+		}
+	}
+
+	// 验证默认 /api/overview 与显式 ?provider=codex
+	for _, path := range []string{"/api/overview", "/api/overview?provider=codex"} {
+		r, err := client.Get(baseURL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(r.Body)
+		_ = r.Body.Close()
+		var rep testReport
+		if err := json.Unmarshal(b, &rep); err != nil {
+			t.Fatalf("unmarshal %s: %v", path, err)
+		}
+		if rep.Provider != "codex" || rep.Summary.Metrics.TotalTokens != 1990 {
+			t.Fatalf("unexpected overview from %s: %+v", path, rep)
+		}
+	}
+
+	// 未知 provider 返回 400
+	badResp, err := client.Get(baseURL + "/api/overview?provider=unknown")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = badResp.Body.Close()
+	if badResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for unknown provider, got %d", badResp.StatusCode)
+	}
+
+	// 单会话下钻支持 provider 参数
+	sessResp, err := client.Get(baseURL + "/api/session/main?provider=codex")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessBody, _ := io.ReadAll(sessResp.Body)
+	_ = sessResp.Body.Close()
+	if sessResp.StatusCode != http.StatusOK || !strings.Contains(string(sessBody), `"id":"main-1111"`) {
+		t.Fatalf("unexpected /api/session/main?provider=codex: status=%d body=%s", sessResp.StatusCode, sessBody)
+	}
+
+	cancel()
+	select {
+	case runErr := <-errCh:
+		if runErr != nil {
+			t.Fatalf("web server returned error on shutdown: %v", runErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("web server did not shut down in time")
+	}
+}
