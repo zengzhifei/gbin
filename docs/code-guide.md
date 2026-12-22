@@ -9,7 +9,7 @@
 | `internal/cli` | 命令树组装与框架管理子命令（`root`、`alias`、`config`、`install`、`ps`、`uninstall`、`update`） |
 | `internal/installer` | 安装清单、三套 Shell 适配器生成、别名存储与循环校验 |
 | `internal/config` | 通用按节 `yaml.v3` 用户配置读写（`LoadRaw` / `LoadSection` / `SaveSection` / `FormatYAML`）与路径定位 |
-| `internal/daemon` | 轻量后台进程拉起（`Setsid` + 就绪握手）、存活校验、优雅停止与 `~/.gbin/state/daemons/` 状态管理 |
+| `internal/daemon` | 轻量后台进程拉起（`Setsid` + 就绪握手）、存活校验、优雅停止、开机自启托管（`launchd`/`systemd --user`）与 `~/.gbin/state/daemons/` 状态管理 |
 | `internal/executil` | 进程退出码运行时、父 Shell 切目录协议、外部命令与原生 TTY 管道执行 |
 | `internal/fsutil` | 原子临时写入、`flock` 系统锁与跨卷移动判定 |
 | `internal/registry` | 用户级业务命令自注册表与配置说明收集（`Register` / `All` / `ConfigDocs`） |
@@ -47,8 +47,8 @@ gbin/
 │   │   ├── config.go           # gbin config edit [命令名] 分节编辑校验与 path / show / example
 │   │   ├── config_test.go      # config edit 分节编辑校验与 show / example 测试
 │   │   ├── install.go          # gbin install 入口
-│   │   ├── ps.go               # gbin ps 运行中服务汇总查看与按 PID/全部停止
-│   │   ├── ps_test.go          # gbin ps 列表、JSON 输出、按 PID/全部停止与误杀防护测试
+│   │   ├── ps.go               # gbin ps 运行中服务汇总查看、按 PID/全部停止与 autostart 开机自启管理
+│   │   ├── ps_test.go          # gbin ps 列表、JSON 输出、按 PID/全部停止、误杀防护与 autostart 生命周期测试
 │   │   ├── root.go             # 命令树组装与同名快捷入口分发
 │   │   ├── root_test.go        # 验证自注册命令与 commands/*.go 一致及 help 输出
 │   │   ├── uninstall.go        # gbin uninstall 入口
@@ -65,6 +65,8 @@ gbin/
 │   │   ├── config.go           # 通用 yaml.v3 按节解码与写回（LoadRaw / LoadSection / SaveSection / FormatYAML）
 │   │   └── config_test.go      # YAML 按节读写、键名大小写/点号保留与格式化测试
 │   ├── daemon/
+│   │   ├── autostart.go        # 跨平台开机自启服务托管（macOS LaunchAgent plist / Linux systemd --user unit）
+│   │   ├── autostart_test.go   # 开机自启参数校验、plist/unit 生成与启停卸载测试
 │   │   ├── daemon.go           # Setsid 后台进程拉起、就绪握手、状态持久化与 SIGTERM/SIGKILL 停止
 │   │   └── daemon_test.go      # 后台进程状态清理、停止与失败日志回显测试
 │   ├── executil/

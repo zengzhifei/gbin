@@ -162,3 +162,104 @@ func TestPsListsServicesAndStopsByPIDAndAll(t *testing.T) {
 		t.Fatalf("expected empty after stop-all: err=%v out=%s", err, afterOut)
 	}
 }
+
+func TestPsAutostartLifecycle(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, ".gbin")
+	userHome := filepath.Join(tmp, "user")
+
+	loaded := map[string]bool{}
+	newMgr := func(h string) (*daemon.AutostartManager, error) {
+		return &daemon.AutostartManager{
+			Home:     h,
+			UserHome: userHome,
+			GOOS:     "darwin",
+			UID:      501,
+			Binary:   filepath.Join(h, "bin", "gbin"),
+			RunCmd: func(name string, args ...string) ([]byte, error) {
+				if name == "launchctl" && len(args) >= 2 {
+					switch args[0] {
+					case "bootstrap":
+						loaded["com.gbin.aiusage"] = true
+					case "bootout":
+						delete(loaded, strings.TrimPrefix(args[1], "gui/501/"))
+					case "print":
+						label := strings.TrimPrefix(args[1], "gui/501/")
+						if loaded[label] {
+							return []byte("ok"), nil
+						}
+						return nil, os.ErrNotExist
+					}
+				}
+				return nil, nil
+			},
+		}, nil
+	}
+
+	execPsMock := func(args ...string) (string, error) {
+		var out bytes.Buffer
+		cmd := newPsCommand(home, newMgr)
+		cmd.SetOut(&out)
+		cmd.SetErr(&out)
+		cmd.SilenceUsage = true
+		cmd.SilenceErrors = true
+		cmd.SetArgs(args)
+		err := cmd.Execute()
+		return out.String(), err
+	}
+
+	// 空列表
+	emptyOut, err := execPsMock("autostart")
+	if err != nil || !strings.Contains(emptyOut, "未配置任何开机自启服务") {
+		t.Fatalf("unexpected empty autostart output: err=%v out=%s", err, emptyOut)
+	}
+	emptyJSON, err := execPsMock("autostart", "--json")
+	if err != nil || strings.TrimSpace(emptyJSON) != "[]" {
+		t.Fatalf("expected empty json array, err=%v out=%s", err, emptyJSON)
+	}
+
+	// 拒绝 --daemon 参数
+	if _, err := execPsMock("autostart", "add", "aiusage", "--", "aiusage", "agy", "--daemon"); err == nil {
+		t.Fatalf("expected error when passing --daemon to autostart add")
+	}
+
+	// 新增并立即启动
+	addOut, err := execPsMock("autostart", "add", "--keep-alive", "aiusage", "--", "aiusage", "agy", "--web", "--port", "8910")
+	if err != nil {
+		t.Fatalf("autostart add failed: %v\n%s", err, addOut)
+	}
+	if !strings.Contains(addOut, "已注册并立即启动开机自启服务 aiusage") || !strings.Contains(addOut, "gbin aiusage agy --web --port 8910") {
+		t.Fatalf("unexpected add output:\n%s", addOut)
+	}
+
+	// 列表与 JSON
+	listOut, err := execPsMock("autostart", "list")
+	if err != nil {
+		t.Fatalf("autostart list failed: %v\n%s", err, listOut)
+	}
+	for _, want := range []string{"aiusage", "已加载", "是", "gbin aiusage agy --web --port 8910"} {
+		if !strings.Contains(listOut, want) {
+			t.Fatalf("expected list output to contain %q, got:\n%s", want, listOut)
+		}
+	}
+
+	jsonOut, err := execPsMock("autostart", "list", "--json")
+	if err != nil {
+		t.Fatalf("autostart list --json failed: %v", err)
+	}
+	var items []autostartListItem
+	if err := json.Unmarshal([]byte(jsonOut), &items); err != nil || len(items) != 1 || !items[0].Loaded || !items[0].KeepAlive {
+		t.Fatalf("unexpected autostart json: err=%v items=%+v out=%s", err, items, jsonOut)
+	}
+
+	// 移除
+	rmOut, err := execPsMock("autostart", "rm", "aiusage")
+	if err != nil || !strings.Contains(rmOut, "已停止并移除开机自启服务 aiusage") {
+		t.Fatalf("autostart rm failed: err=%v out=%s", err, rmOut)
+	}
+
+	afterOut, err := execPsMock("autostart")
+	if err != nil || !strings.Contains(afterOut, "未配置任何开机自启服务") {
+		t.Fatalf("expected empty after rm: err=%v out=%s", err, afterOut)
+	}
+}

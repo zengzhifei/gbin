@@ -148,13 +148,17 @@ gbin aiusage agy --status           # 查看后台仪表盘运行状态
 gbin aiusage agy --stop             # 停止后台运行的仪表盘
 ```
 
-### 服务总览（`gbin ps`）
+### 服务总览与开机自启（`gbin ps`）
 
 ```sh
-gbin ps                             # 查看所有运行中的 gbin 服务（含前台与后台）
-gbin ps --json                      # 以 JSON 格式输出运行中的服务列表
-gbin ps --stop 12345                # 按 PID 停止指定 gbin 服务
-gbin ps --stop-all                  # 停止全部运行中的 gbin 服务
+gbin ps                                                           # 查看所有运行中的 gbin 服务（含前台与后台）
+gbin ps --json                                                    # 以 JSON 格式输出运行中的服务列表
+gbin ps --stop 12345                                              # 按 PID 停止指定 gbin 服务
+gbin ps --stop-all                                                # 停止全部运行中的 gbin 服务
+gbin ps autostart                                                 # 查看已配置的开机自启服务（macOS launchd / Linux systemd --user）
+gbin ps autostart add aiusage -- aiusage agy --web                # 注册开机自启服务并立即启动（需使用前台模式，勿传 -d/--daemon）
+gbin ps autostart add --keep-alive files -- httpfs ./dist -p 8080 # 开启异常退出自动拉起
+gbin ps autostart rm aiusage                                      # 停止并移除指定开机自启服务
 ```
 
 ### 别名管理（`gbin alias`）
