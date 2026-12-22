@@ -24,6 +24,8 @@ gbin/
 ├── commands/
 │   ├── aiusage.go              # AI 工具会话（agy / codex）Token 用量与缓存命中率统计（CLI + 多 Tab Web 仪表盘）
 │   ├── aiusage_test.go         # aiusage 黑盒单元测试
+│   ├── ghfast.go               # GitHub 访问加速管理（多源聚合、并发 TCP 测速优选 Hosts 与状态检查）
+│   ├── ghfast_test.go          # ghfast 黑盒单元测试
 │   ├── httpfs.go               # 轻量 HTTP 文件服务（目录浏览、上传下载、Basic Auth 与后台实例管理）
 │   ├── httpfs_test.go          # httpfs 黑盒单元测试
 │   ├── ipinfo.go               # 本机网卡 IP 速查、可选公网出口 IP 查询与 CIDR 子网计算

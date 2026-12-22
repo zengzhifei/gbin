@@ -55,7 +55,7 @@ gbin uninstall             # 删除受管二进制、软链、补全和启动文
 
 ## 使用方法
 
-支持 `gbin <命令>`（如 `gbin scd`）和直接调用 `<命令>`（如 `scd`、`saferm`、`runcmd`、`sdu`、`httpfs`、`xrun`、`ipinfo`、`aiusage`）两种方式，并自动安装命令行 Tab 补全。
+支持 `gbin <命令>`（如 `gbin scd`）和直接调用 `<命令>`（如 `scd`、`saferm`、`runcmd`、`sdu`、`httpfs`、`xrun`、`ipinfo`、`aiusage`、`ghfast`）两种方式，并自动安装命令行 Tab 补全。
 
 ### saferm
 
@@ -146,6 +146,17 @@ gbin aiusage codex --web            # 启动仪表盘并默认打开 CODEX 标�
 gbin aiusage agy --daemon           # 后台启动本地实时统计网页仪表盘（自动启用 --web）
 gbin aiusage agy --status           # 查看后台仪表盘运行状态
 gbin aiusage agy --stop             # 停止后台运行的仪表盘
+```
+
+### ghfast
+
+```sh
+gbin ghfast                         # 查看当前 GitHub 加速状态总览与过期提醒
+gbin ghfast hosts                   # 多源拉取、并发测速优选并更新 /etc/hosts 受管区块（按需 sudo）
+gbin ghfast hosts update --dry-run  # 预览将写入的受管区块，不修改 /etc/hosts（免 sudo）
+gbin ghfast hosts update --no-test  # 跳过测速，按源顺序直接生成并写入
+gbin ghfast hosts test              # 仅拉取并测速展示各域名最优 IP 与延迟（免 sudo）
+gbin ghfast hosts clean             # 清除 /etc/hosts 中的受管区块并刷新 DNS 缓存
 ```
 
 ### 服务总览与开机自启（`gbin ps`）
