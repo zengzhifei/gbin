@@ -55,7 +55,7 @@ gbin uninstall             # 删除受管二进制、软链、补全和启动文
 
 ## 使用方法
 
-支持 `gbin <命令>`（如 `gbin scd`）和直接调用 `<命令>`（如 `scd`、`saferm`、`runcmd`、`sdu`、`httpfs`、`xrun`、`ipinfo`、`aiusage`、`ghfast`）两种方式，并自动安装命令行 Tab 补全。
+支持 `gbin <命令>`（如 `gbin scd`）和直接调用 `<命令>`（如 `scd`、`saferm`、`runcmd`、`sdu`、`httpfs`、`xrun`、`ipinfo`、`aiusage`、`ghfast`、`pigeon`）两种方式，并自动安装命令行 Tab 补全。
 
 ### saferm
 
@@ -158,6 +158,19 @@ gbin ghfast hosts update --no-test  # 跳过测速，按源顺序直接生成并
 gbin ghfast hosts test              # 仅拉取并测速展示各域名最优 IP 与延迟（免 sudo）
 gbin ghfast hosts clean             # 清除 /etc/hosts 中的受管区块并刷新 DNS 缓存
 ```
+
+### pigeon
+
+```sh
+gbin pigeon "构建完成"                                    # 发送消息到默认渠道
+gbin pigeon -c work_wx,me_mail -t "告警" "磁盘使用率 >90%" # 指定多个渠道同时发送
+tail -n 20 app.log | gbin pigeon -t "错误日志"             # 从标准输入管道读取正文发送
+gbin pigeon --md -t "构建报告" -f ./report.md              # 以 Markdown 格式发送文件内容
+gbin pigeon --dry-run -c me_mail "测试消息"                # 预览发送目标与内容（不实际发送）
+gbin pigeon list                                          # 查看已配置渠道（敏感信息自动脱敏）
+```
+
+> 支持企业微信机器人、邮件（SMTP，含 SMTPS/STARTTLS）、钉钉机器人、飞书机器人及通用 Webhook，可通过 `gbin config example pigeon` 查看配置格式。
 
 ### 服务总览与开机自启（`gbin ps`）
 
